@@ -14,10 +14,12 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -36,22 +38,22 @@ constexpr auto kMetadataTimeout = std::chrono::seconds(30);
 constexpr int64_t kMaxTorrentFileBytes = 32 * 1024 * 1024;
 constexpr int kMaxCachedPieces = 4;
 constexpr int64_t kMaxCachedPieceBytes = 32 * 1024 * 1024;
-constexpr int kMaxWindowPieces = 512;
 
-std::string formatBytes(int64_t bytes) {
-    if (bytes < 0) bytes = 0;
-    char buf[64];
-    const double b = static_cast<double>(bytes);
-    if (bytes >= 1024LL * 1024 * 1024) {
-        std::snprintf(buf, sizeof(buf), "%.2f GB", b / (1024.0 * 1024.0 * 1024.0));
-    } else if (bytes >= 1024LL * 1024) {
-        std::snprintf(buf, sizeof(buf), "%.1f MB", b / (1024.0 * 1024.0));
-    } else if (bytes >= 1024) {
-        std::snprintf(buf, sizeof(buf), "%.1f KB", b / 1024.0);
-    } else {
-        std::snprintf(buf, sizeof(buf), "%lld B", static_cast<long long>(bytes));
+bool isValidInterface(std::string const& iface) {
+    if (iface.empty()) return true;
+    for (char c : iface) {
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':'
+            || c == '-';
+        if (!ok) return false;
     }
-    return buf;
+    return true;
+}
+
+int rateLimitBytes(uint64_t kbps) {
+    const uint64_t max_bytes = static_cast<uint64_t>(std::numeric_limits<int>::max());
+    if (kbps > max_bytes / 1024) return std::numeric_limits<int>::max();
+    return static_cast<int>(kbps * 1024);
 }
 
 std::string hexBytes(char const* data, size_t n) {
@@ -169,7 +171,8 @@ void checkExistingPathSafe(std::filesystem::path const& root, std::filesystem::p
 
 class Torrent::Impl {
 public:
-    Impl(std::string const& source, std::string const& cache, int file_index);
+    Impl(std::string const& source, std::string const& cache, int file_index,
+        uint64_t max_dl_kbps, uint64_t max_ul_kbps, std::string const& net_interface);
     ~Impl();
 
     int64_t size() const { return file_size_; }
@@ -225,7 +228,12 @@ private:
     std::vector<char> pending_data_;
 };
 
-Torrent::Impl::Impl(std::string const& source, std::string const& cache, int file_index) {
+Torrent::Impl::Impl(std::string const& source, std::string const& cache, int file_index,
+    uint64_t max_dl_kbps, uint64_t max_ul_kbps, std::string const& net_interface) {
+    if (!isValidInterface(net_interface)) {
+        throw std::runtime_error("invalid network interface name: " + net_interface
+            + " (allowed: letters, digits, . _ : -)");
+    }
     std::filesystem::path cache_root = prepareCacheRoot(cache);
 
     lt::settings_pack sp;
@@ -243,6 +251,21 @@ Torrent::Impl::Impl(std::string const& source, std::string const& cache, int fil
     // buffered (libtorrent considers that "finished" and otherwise drops seeds).
     sp.set_bool(lt::settings_pack::close_redundant_connections, false);
     sp.set_int(lt::settings_pack::connections_limit, 200);
+    if (max_dl_kbps > 0) {
+        sp.set_int(lt::settings_pack::download_rate_limit, rateLimitBytes(max_dl_kbps));
+    }
+    if (max_ul_kbps > 0) {
+        sp.set_int(lt::settings_pack::upload_rate_limit, rateLimitBytes(max_ul_kbps));
+    }
+    if (!net_interface.empty()) {
+        sp.set_str(lt::settings_pack::outgoing_interfaces, net_interface);
+        // listen_interfaces pairs a device/IP with a port; bracket IPv6
+        // literals (which contain colons) per libtorrent's documented format.
+        std::string listen = net_interface.find(':') != std::string::npos
+            ? "[" + net_interface + "]:0"
+            : net_interface + ":0";
+        sp.set_str(lt::settings_pack::listen_interfaces, listen);
+    }
 
     lt::add_torrent_params atp;
     const bool is_magnet = source.rfind("magnet:", 0) == 0;
@@ -660,22 +683,30 @@ void Torrent::Impl::cancel() {
 
 std::string Torrent::Impl::stats() const {
     int64_t down_rate = 0;
+    int64_t up_rate = 0;
     int peers = 0;
+    bool has_metadata = false;
+    bool status_ok = false;
     if (handle_.is_valid()) {
         try {
             lt::torrent_status st = handle_.status();
             down_rate = st.download_payload_rate;
+            up_rate = st.upload_payload_rate;
             peers = st.num_peers;
+            has_metadata = st.has_metadata;
+            status_ok = true;
         } catch (...) {
         }
     }
 
     int64_t buffer = 0;
+    int64_t target_bytes = 0;
     const int64_t cur = pos_.load();
     if (handle_.is_valid() && piece_length_ > 0 && cur >= 0 && cur < file_size_) {
         const int64_t abs = file_offset_ + cur;
         const int64_t first = abs / piece_length_;
-        const int64_t limit = std::min<int64_t>(last_piece_, first + kMaxWindowPieces - 1);
+        const int want = targetWindowPieces(down_rate);
+        const int64_t limit = std::min<int64_t>(last_piece_, first + want - 1);
         for (int64_t p = first; p <= limit; ++p) {
             if (!handle_.have_piece(lt::piece_index_t(static_cast<int>(p)))) break;
             const int64_t p_start = p * static_cast<int64_t>(piece_length_);
@@ -684,18 +715,45 @@ std::string Torrent::Impl::stats() const {
             const int64_t hi = std::min<int64_t>(p_end, file_offset_ + file_size_);
             if (hi > lo) buffer += hi - lo;
         }
+        const int64_t window_bytes = static_cast<int64_t>(want) * piece_length_;
+        target_bytes = std::min(window_bytes, file_size_ - cur);
+    }
+    int64_t buf_pct = 0;
+    if (target_bytes > 0 && buffer > 0) {
+        buf_pct = std::min<int64_t>(100, (buffer * 100) / target_bytes);
     }
 
-    std::string line = "download " + formatBytes(down_rate) + "/s, peers " + std::to_string(peers)
-        + ", buffer " + formatBytes(buffer);
-    if (failed_.load()) line += " (error: " + errorString() + ")";
-    else if (cancelled_.load()) line += " (cancelled)";
-    return line;
+    std::string state = "idle";
+    if (failed_.load()) {
+        state = "error";
+    } else if (cancelled_.load()) {
+        state = "idle";
+    } else if (!status_ok || !has_metadata) {
+        state = "searching";
+    } else if (file_size_ <= 0 || cur >= file_size_) {
+        state = "idle";
+    } else if (buf_pct >= 100) {
+        state = "buffered";
+    } else if (down_rate > 0) {
+        state = "downloading";
+    } else if (peers == 0 && buffer == 0) {
+        state = "searching";
+    } else {
+        state = "buffering";
+    }
+
+    return "peers=" + std::to_string(peers)
+        + " dl_kbps=" + std::to_string(down_rate / 1024)
+        + " ul_kbps=" + std::to_string(up_rate / 1024)
+        + " buf_pct=" + std::to_string(buf_pct)
+        + " state=" + state;
 }
 
-Torrent::Torrent(const std::string& source, const std::string& cache, int file_index) {
+Torrent::Torrent(const std::string& source, const std::string& cache, int file_index,
+    uint64_t max_dl_kbps, uint64_t max_ul_kbps, const std::string& net_interface) {
     try {
-        impl_ = std::make_unique<Impl>(source, cache, file_index);
+        impl_ = std::make_unique<Impl>(source, cache, file_index,
+            max_dl_kbps, max_ul_kbps, net_interface);
     } catch (std::runtime_error const&) {
         throw;
     } catch (std::exception const& e) {

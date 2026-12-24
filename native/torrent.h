@@ -13,9 +13,16 @@ public:
     // cache:  directory used for this torrent's isolated piece cache.
     // file_index: desired file index, or -1 to auto-select the largest video
     //             file (falling back to the largest file).
-    // Throws std::runtime_error on invalid input, unsafe torrent paths,
-    // metadata timeout or session startup failure.
-    Torrent(const std::string& source, const std::string& cache, int file_index);
+    // max_dl_kbps / max_ul_kbps: session bandwidth limits in KiB/s; 0 means
+    //             unlimited.
+    // net_interface: optional interface name or IP address (for example
+    //             "en0" or "utun4") to bind outgoing and listening sockets to.
+    //             Empty means automatic/default. Throws std::runtime_error on
+    //             invalid input, unsafe torrent paths, metadata timeout or
+    //             session startup failure.
+    Torrent(const std::string& source, const std::string& cache, int file_index,
+            uint64_t max_dl_kbps = 0, uint64_t max_ul_kbps = 0,
+            const std::string& net_interface = std::string());
     ~Torrent();
 
     Torrent(const Torrent&) = delete;
@@ -37,7 +44,8 @@ public:
     // Thread-safe; causes a blocked read() to return -1 promptly.
     void cancel();
 
-    // One-line status: download speed, connected peers and buffered bytes.
+    // Structured one-line status:
+    //   peers=<n> dl_kbps=<n> ul_kbps=<n> buf_pct=<n> state=<searching|buffering|downloading|buffered|idle|error>
     std::string stats() const;
 
 private:

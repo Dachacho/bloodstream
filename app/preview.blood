@@ -227,6 +227,9 @@ priv fn preview_settings(mut s: State) {
     s.prefs.autoplay = true
     s.prefs.quality = 2u64
     s.prefs.reduce_motion = false
+    s.prefs.max_dl_kbps = 10240u64
+    s.prefs.max_ul_kbps = 1024u64
+    s.prefs.net_interface = "utun4"
     s.back.clear()
     s.field = ""
     s.error = ""
@@ -275,7 +278,7 @@ pub fn preview() -> u8 needs { ui.WindowHost } {
     s.elapsed_ms = 2300
     s.playing = true
     s.play_percent = 36.0
-    s.status = "The Architecture of Memory    42:50 / 119:00    download 1.8 MB/s, peers 12, buffer 38.2 MB"
+    s.status = "The Architecture of Memory    42:50 / 119:00    ${stats_summary(PlaybackStats { peers: 12, dl_kbps: 1800, ul_kbps: 180, buf_pct: 65, state: "buffering", seen: true })}"
     if !frame(mut sh, mut scene, s, "preview") { return 5 }
 
     // A selected title has its own wide still and streaming workspaces.

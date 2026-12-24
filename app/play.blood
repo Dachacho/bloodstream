@@ -1,13 +1,89 @@
 namespace app
 
+pub struct PlaybackStats {
+    pub peers: u64 = 0
+    pub dl_kbps: u64 = 0
+    pub ul_kbps: u64 = 0
+    pub buf_pct: u64 = 0
+    pub state: str = ""
+    pub seen: bool = false
+}
+
 pub struct Session {
     pub media: Item = Item {}
     pub position: u64 = 0
     pub duration: u64 = 0
     pub finished: bool = false
     pub stats: str = ""
+    pub torrent_stats: PlaybackStats = PlaybackStats {}
     pub error: str = ""
     pub queue: Vec<Item> = []
+}
+
+/// Parses structured `STATS peers=.. dl_kbps=.. ul_kbps=.. buf_pct=.. state=..`
+/// output from the native torrent engine. Unknown or malformed fields default
+/// safely so older or partial status lines never break playback updates.
+pub fn parse_stats(line: str) -> PlaybackStats {
+    let stats = PlaybackStats {}
+    let body = if line.starts_with("STATS ") { line[6..line.len()].clone() } else { line.clone() }
+    for token in body.split(" ") {
+        if token.is_empty() { continue }
+        let parts = token.split("=")
+        if parts.len() != 2 { continue }
+        let key = parts[0]
+        let value = parts[1]
+        if key == "state" {
+            if !value.is_empty() {
+                stats.state = value.clone()
+                stats.seen = true
+            }
+        } else if key == "peers" || key == "dl_kbps" || key == "ul_kbps" || key == "buf_pct" {
+            let parsed: Option<u64> = try {
+                std.Option.Some(std.num.parse_u64(value)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => std.Option.None,
+            }
+            if parsed is .Some(n) {
+                stats.seen = true
+                match key {
+                    "peers" => stats.peers = n,
+                    "dl_kbps" => stats.dl_kbps = n,
+                    "ul_kbps" => stats.ul_kbps = n,
+                    _ => stats.buf_pct = std.num.min(100u64, n),
+                }
+            }
+        }
+    }
+    stats
+}
+
+pub fn stats_state_label(state: str) -> str {
+    match state {
+        "searching" => "Searching",
+        "buffering" => "Buffering",
+        "downloading" => "Downloading",
+        "buffered" => "Buffered",
+        "idle" => "Idle",
+        "error" => "Error",
+        _ => "",
+    }
+}
+
+pub fn stats_speed_label(kbps: u64) -> str {
+    if kbps < 1024u64 { return "$kbps KB/s" }
+    let whole = kbps / 1024u64
+    let tenth = (kbps % 1024u64) * 10u64 / 1024u64
+    "$whole.$tenth MB/s"
+}
+
+/// Short banner summary: live peers, download speed, and buffer state/percent.
+pub fn stats_summary(stats: PlaybackStats) -> str {
+    if !stats.seen { return "" }
+    let peer_word = if stats.peers == 1u64 { "peer" } else { "peers" }
+    let speed = stats_speed_label(stats.dl_kbps)
+    let state = stats_state_label(stats.state)
+    let buffer = if state.is_empty() { "${stats.buf_pct}% buffered" } else { "$state ${stats.buf_pct}%" }
+    "${stats.peers} $peer_word · $speed · $buffer"
 }
 
 priv fn seconds(value: str) -> u64 {
@@ -21,7 +97,10 @@ pub fn progress(mut session: Session, line: str) -> bool {
         return true
     }
     if line.starts_with("ERROR ") { session.error = line[6..line.len()].clone() }
-    if line.starts_with("STATS ") { session.stats = line[6..line.len()].clone() }
+    if line.starts_with("STATS ") {
+        session.stats = line[6..line.len()].clone()
+        session.torrent_stats = parse_stats(session.stats)
+    }
     if line.starts_with("PROGRESS ") {
         let values = line.split(" ")
         if values.len() == 3 {
@@ -37,7 +116,16 @@ pub fn progress(mut session: Session, line: str) -> bool {
     false
 }
 
-pub fn player_args(media: Item, start: u64, path: str, subtitle: str, headless: bool) -> Vec<str> {
+pub fn player_args(
+    media: Item,
+    start: u64,
+    path: str,
+    subtitle: str,
+    headless: bool,
+    max_dl_kbps: u64,
+    max_ul_kbps: u64,
+    net_interface: str,
+) -> Vec<str> {
     let args: Vec<str> = ["--cache", "$path/Torrents"]
     if headless { args.push("--headless") }
     if !media.title.trim().is_empty() && !media.title.starts_with("--") {
@@ -53,6 +141,12 @@ pub fn player_args(media: Item, start: u64, path: str, subtitle: str, headless: 
         args.push("${media.index}")
     }
     if start > 0 { args.push("--start"); args.push("$start") }
+    if max_dl_kbps > 0 { args.push("--max-dl-kbps"); args.push("$max_dl_kbps") }
+    if max_ul_kbps > 0 { args.push("--max-ul-kbps"); args.push("$max_ul_kbps") }
+    if !net_interface.is_empty() && valid_interface(net_interface) {
+        args.push("--interface")
+        args.push(net_interface.clone())
+    }
     args.push("--")
     args.push(media.source.clone())
     args
@@ -87,7 +181,39 @@ test "network inputs cannot open arbitrary local files" {
     assert !linked("/tmp/test")
     assert linked("magnet:?xt=urn:btih:test")
     assert direct("https://sample.example/video?secret=test").title == "sample.example"
-    let args = player_args(direct("/Movies/one film.mp4"), 14, "cache", "/a.srt", false)
+    let args = player_args(direct("/Movies/one film.mp4"), 14, "cache", "/a.srt", false, 0, 0, "")
     assert args[4] == "--subtitle" && args[5] == "/a.srt"
     assert args[args.len()-1] == "/Movies/one film.mp4"
+    let limited = player_args(direct("https://sample.example/video"), 0, "cache", "", true, 5120, 250, "en0")
+    assert limited.contains("--max-dl-kbps") && limited.contains("5120")
+    assert limited.contains("--max-ul-kbps") && limited.contains("250")
+    assert limited.contains("--interface") && limited.contains("en0")
+    let unsafe = player_args(direct("https://sample.example/video"), 0, "cache", "", false, 0, 0, "en0 bad")
+    assert !unsafe.contains("--interface")
+}
+
+test "structured torrent stats parse and summarize for the playback banner" {
+    let stats = parse_stats("peers=12 dl_kbps=4200 ul_kbps=180 buf_pct=65 state=buffering")
+    assert stats.seen
+    assert stats.peers == 12u64 && stats.dl_kbps == 4200u64 && stats.ul_kbps == 180u64
+    assert stats.buf_pct == 65u64 && stats.state == "buffering"
+    let summary = stats_summary(stats)
+    assert summary.contains("12 peers")
+    assert summary.contains("4.1 MB/s")
+    assert summary.contains("Buffering 65%")
+    assert summary.contains("4.1") && !summary.contains("4200")
+    let session = Session {}
+    assert !progress(mut session, "STATS peers=1 dl_kbps=512 ul_kbps=0 buf_pct=100 state=buffered")
+    assert session.torrent_stats.peers == 1u64
+    assert session.torrent_stats.state == "buffered"
+    let summary_one = stats_summary(session.torrent_stats)
+    assert summary_one.contains("1 peer") && !summary_one.contains("1 peers")
+    assert summary_one.contains("512 KB/s")
+    assert summary_one.contains("Buffered 100%")
+    let prefixed = parse_stats("STATS peers=3 dl_kbps=1024 ul_kbps=2048 buf_pct=200 state=searching")
+    assert prefixed.peers == 3u64 && prefixed.buf_pct == 100u64 && prefixed.state == "searching"
+    let empty = parse_stats("")
+    assert !empty.seen && stats_summary(empty) == ""
+    let partial = parse_stats("peers=nope state=")
+    assert !partial.seen
 }

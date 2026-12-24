@@ -200,7 +200,8 @@ priv fn start(mut s: State, mut rt: Runtime, item: Item, move queue: Vec<Item>) 
         if !rec.finished { pos = rec.position }
     }
     rt.session = Session { media: item.clone(), position: pos, queue: move queue }
-    launch(mut rt.player, "${rt.bin}/bloodstream-player", player_args(item, pos, rt.cache, s.page.subtitle, rt.headless))
+    launch(mut rt.player, "${rt.bin}/bloodstream-player", player_args(item, pos, rt.cache, s.page.subtitle, rt.headless,
+        s.prefs.max_dl_kbps, s.prefs.max_ul_kbps, s.prefs.net_interface))
     s.playing = true
     s.play_percent = 0.0
     s.status = "Opening ${item.title}…"
@@ -458,6 +459,15 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
         .CacheLimit => {
             s.prefs.cache_limit_mb = next_cache_limit(s.prefs.cache_limit_mb)
             refresh_cache_budget(mut s, rt)
+        }
+        .DownloadLimit => s.prefs.max_dl_kbps = next_dl_limit(s.prefs.max_dl_kbps)
+        .UploadLimit => s.prefs.max_ul_kbps = next_ul_limit(s.prefs.max_ul_kbps)
+        .NetInterface(value) => {
+            if valid_interface(value) {
+                s.prefs.net_interface = move value
+            } else {
+                s.error = "Network interface may only contain letters, digits, dot, underscore, colon and dash."
+            }
         }
         .Feature(index) => change_feature(mut s, index)
         .Autoplay => s.prefs.autoplay = !s.prefs.autoplay

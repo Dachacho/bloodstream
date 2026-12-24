@@ -91,12 +91,14 @@ int bs_file_option(const char *k, size_t kn, const char *v, size_t vn) {
     array.u.list = &list;
     return result(mpv_set_option(mpv, std::string(k,kn).c_str(), MPV_FORMAT_NODE, &array));
 }
-int bs_load(const char *src, size_t n, const char *cache, size_t cn, int index, uint32_t torrent) {
+int bs_load(const char *src, size_t n, const char *cache, size_t cn, int index, uint32_t torrent,
+            uint64_t max_dl_kbps, uint64_t max_ul_kbps, const char *iface, size_t iface_n) {
     try {
         std::string path(src,n);
         int rc;
         if (torrent) {
-            stream = std::make_unique<Torrent>(path, std::string(cache,cn), index);
+            stream = std::make_unique<Torrent>(path, std::string(cache,cn), index,
+                max_dl_kbps, max_ul_kbps, std::string(iface, iface_n));
             path = "bstorrent://media";
         }
         rc = withEvents(^int {
