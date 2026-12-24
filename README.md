@@ -35,7 +35,7 @@ Discovery, search, calendar and subtitle lookups send the relevant queries or ti
 
 ## Build and test
 
-Requirements: Apple Silicon, macOS 15 or later, Xcode Command Line Tools, Homebrew under `/opt/homebrew`, and Blood. Packages pin toolchain **0.0.19**; the current Blood compiler still selects it through `BLOOD_TOOLCHAIN`. The Makefile exports `BLOOD_TOOLCHAIN=0.0.19` for every module. Override `BLOOD=...` if your Blood binary lives elsewhere, or prefix direct `blood` commands with `BLOOD_TOOLCHAIN=0.0.19`.
+Requirements: Apple Silicon, macOS 15 or later, Xcode Command Line Tools, Homebrew under `/opt/homebrew`, and Blood toolchain **0.0.22**. The Makefile exports `BLOOD_TOOLCHAIN=0.0.22` for every module. Override `BLOOD=...` if your Blood binary lives elsewhere, or prefix direct `blood` commands with `BLOOD_TOOLCHAIN=0.0.22`.
 
 ```sh
 brew install pkgconf mpv libtorrent-rasterbar ffmpeg

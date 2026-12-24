@@ -1,6 +1,6 @@
 Package {
     name: "player"
-    toolchain: "0.0.19"
+    toolchain: "0.0.22"
     version: "0.1.0"
     entry: "player.main"
     ffi: Ffi {

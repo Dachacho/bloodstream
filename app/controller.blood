@@ -1,6 +1,6 @@
 namespace app
 
-pub bundle Services = { std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host }
+pub bundle Services = { std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host, sql.Db }
 
 pub linear struct Runtime {
     pub bin: str

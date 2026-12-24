@@ -54,13 +54,12 @@ priv fn to_record(row: DbRecord) -> Record {
     }
 }
 
-priv fn init_impl(path: str) needs { std.sys.Fs } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, .{}) } {
-        sql.exec_script(SCHEMA)?
-    }
+priv fn init_impl(path: str) needs { sql.Db } fails { sql.Error } {
+    let _ = path
+    sql.exec_script(SCHEMA)?
 }
 
-pub fn library_init(path: str) -> bool needs { std.sys.Fs } {
+pub fn library_init(path: str) -> bool needs { sql.Db } {
     (try init_impl(path)) is .Ok(_)
 }
 
@@ -72,39 +71,38 @@ priv fn save_impl(
     position: u64,
     duration: u64,
     finished: bool,
-) needs { std.sys.Fs } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, .{}) } {
-        let current: i64 = sql.scalar<i64>(
-            "SELECT COALESCE(MAX(played_order), 0) FROM items",
-            [],
-        )?
-        let next_order: i64 = current + 1i64
-        let changed = sql.exec(
-            SAVE_UPDATE_SQL,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = path
+    let current: i64 = sql.scalar<i64>(
+        "SELECT COALESCE(MAX(played_order), 0) FROM items",
+        [],
+    )?
+    let next_order: i64 = current + 1i64
+    let changed = sql.exec(
+        SAVE_UPDATE_SQL,
+        [
+            sql.text(title),
+            sql.text(data),
+            sql.int(position.to_i64()),
+            sql.int(duration.to_i64()),
+            sql.bool(finished),
+            sql.int(next_order),
+            sql.text(key),
+        ],
+    )?
+    if changed == 0i64 {
+        let _ = sql.exec(
+            SAVE_INSERT_SQL,
             [
+                sql.text(key),
                 sql.text(title),
                 sql.text(data),
                 sql.int(position.to_i64()),
                 sql.int(duration.to_i64()),
                 sql.bool(finished),
                 sql.int(next_order),
-                sql.text(key),
             ],
         )?
-        if changed == 0i64 {
-            let _ = sql.exec(
-                SAVE_INSERT_SQL,
-                [
-                    sql.text(key),
-                    sql.text(title),
-                    sql.text(data),
-                    sql.int(position.to_i64()),
-                    sql.int(duration.to_i64()),
-                    sql.bool(finished),
-                    sql.int(next_order),
-                ],
-            )?
-        }
     }
 }
 
@@ -116,45 +114,44 @@ pub fn library_save(
     position: u64,
     duration: u64,
     finished: bool,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { sql.Db } {
     !key.is_empty() && (try save_impl(path, key, title, data, position, duration, finished)) is .Ok(_)
 }
 
-priv fn toggle_impl(path: str, key: str, title: str, data: str) needs { std.sys.Fs } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, .{}) } {
-        let changed = sql.exec(TOGGLE_UPDATE_SQL, [sql.text(key)])?
-        if changed == 0i64 {
-            let _ = sql.exec(
-                TOGGLE_INSERT_SQL,
-                [sql.text(key), sql.text(title), sql.text(data)],
-            )?
-        }
+priv fn toggle_impl(path: str, key: str, title: str, data: str) needs { sql.Db } fails { sql.Error } {
+    let _ = path
+    let changed = sql.exec(TOGGLE_UPDATE_SQL, [sql.text(key)])?
+    if changed == 0i64 {
+        let _ = sql.exec(
+            TOGGLE_INSERT_SQL,
+            [sql.text(key), sql.text(title), sql.text(data)],
+        )?
     }
 }
 
-pub fn library_toggle(path: str, key: str, title: str, data: str) -> bool needs { std.sys.Fs } {
+pub fn library_toggle(path: str, key: str, title: str, data: str) -> bool needs { sql.Db } {
     !key.is_empty() && (try toggle_impl(path, key, title, data)) is .Ok(_)
 }
 
-priv fn get_impl(path: str, key: str) -> Option<Record> needs { std.sys.Fs } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, .{}) } {
-        let row = sql.query_opt<DbRecord>(
-            "SELECT key, title, data, position, duration, finished, favorite FROM items WHERE key = ?",
-            [sql.text(key)],
-        )?
-        match row {
-            .Some(value) => .Some(to_record(value)),
-            .None => .None,
-        }
+priv fn get_impl(path: str, key: str) -> Option<Record> needs { sql.Db } fails { sql.Error } {
+    let _ = path
+    let row = sql.query_opt<DbRecord>(
+        "SELECT key, title, data, position, duration, finished, favorite FROM items WHERE key = ?",
+        [sql.text(key)],
+    )?
+    match row {
+        .Some(value) => .Some(to_record(value)),
+        .None => .None,
     }
 }
 
-pub fn library_get(path: str, key: str) -> Option<Record> needs { std.sys.Fs } {
+pub fn library_get(path: str, key: str) -> Option<Record> needs { sql.Db } {
     if key.len() == 0u64 { return .None }
     get_impl(path, key) ?? .None
 }
 
-priv fn list_impl(path: str, kind: str, query: str) -> Vec<Record> needs { std.sys.Fs } fails { sql.Error } {
+priv fn list_impl(path: str, kind: str, query: str) -> Vec<Record> needs { sql.Db } fails { sql.Error } {
+    let _ = path
     let base_filter: str = if kind == "history" {
         "WHERE played_order > 0"
     } else if kind == "continue" {
@@ -184,29 +181,26 @@ priv fn list_impl(path: str, kind: str, query: str) -> Vec<Record> needs { std.s
         params.push(sql.text(query))
     }
 
-    provide { sql.sqlite.Open(path, .{}) } {
-        let rows = sql.query_as<DbRecord>(
-            "SELECT $SELECT_COLS FROM items $filter ORDER BY played_order DESC, rowid DESC",
-            params,
-        )?
-        let out: Vec<Record> = Vec.with_capacity<Record>(rows.len())
-        for row in rows {
-            out.push(to_record(row))
-        }
-        move out
+    let rows = sql.query_as<DbRecord>(
+        "SELECT $SELECT_COLS FROM items $filter ORDER BY played_order DESC, rowid DESC",
+        params,
+    )?
+    let out: Vec<Record> = Vec.with_capacity<Record>(rows.len())
+    for row in rows {
+        out.push(to_record(row))
     }
+    move out
 }
 
-pub fn library_list(path: str, kind: str, query: str) -> Vec<Record> needs { std.sys.Fs } {
+pub fn library_list(path: str, kind: str, query: str) -> Vec<Record> needs { sql.Db } {
     list_impl(path, kind, query) ?? []
 }
 
-priv fn remove_impl(path: str, key: str) needs { std.sys.Fs } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, .{}) } {
-        let _ = sql.exec("DELETE FROM items WHERE key = ?", [sql.text(key)])?
-    }
+priv fn remove_impl(path: str, key: str) needs { sql.Db } fails { sql.Error } {
+    let _ = path
+    let _ = sql.exec("DELETE FROM items WHERE key = ?", [sql.text(key)])?
 }
 
-pub fn library_remove(path: str, key: str) -> bool needs { std.sys.Fs } {
+pub fn library_remove(path: str, key: str) -> bool needs { sql.Db } {
     !key.is_empty() && (try remove_impl(path, key)) is .Ok(_)
 }

@@ -7,7 +7,7 @@ priv fn assert_keys(items: Vec<Record>, expected: [str]) {
     }
 }
 
-priv fn require_record(path: str, key: str) -> Record needs { std.sys.Fs } {
+priv fn require_record(path: str, key: str) -> Record needs { std.sys.Fs, sql.Db } {
     match library_get(path, key) {
         .Some(record) => record,
         .None => Record {
@@ -27,6 +27,7 @@ test "save, metadata, get and list kinds" {
         let tmp = std.r#test.TempDir.with_prefix("library-basic")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path.clone(), .{}) } {
         assert library_init(path)
 
         assert library_get(path, "missing").is_none()
@@ -51,6 +52,8 @@ test "save, metadata, get and list kinds" {
         assert_keys(library_list(path, "continue", ""), ["movie-1"])
         assert library_list(path, "favorites", "").len() == 0u64
         assert_keys(library_list(path, "all", ""), ["movie-1"])
+
+        }
     }
 }
 
@@ -59,6 +62,7 @@ test "progress and favorites are independent" {
         let tmp = std.r#test.TempDir.with_prefix("library-independent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path.clone(), .{}) } {
         assert library_init(path)
 
         let metadata = "{\"source\":\"local\"}"
@@ -91,6 +95,8 @@ test "progress and favorites are independent" {
         assert unfavorited.position == 80u64
         assert unfavorited.data == metadata
         assert library_list(path, "favorites", "").len() == 0u64
+
+        }
     }
 }
 
@@ -99,6 +105,7 @@ test "history ordering, continue, favorites and literal query filtering" {
         let tmp = std.r#test.TempDir.with_prefix("library-order")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path.clone(), .{}) } {
         assert library_init(path)
 
         library_save(path, "movie-1", "Arrival", "{}", 100u64, 200u64, true)
@@ -123,6 +130,8 @@ test "history ordering, continue, favorites and literal query filtering" {
         library_save(path, "percent-item", "100% Real_Under", "{}", 3u64, 4u64, false)
         assert_keys(library_list(path, "history", "%"), ["percent-item"])
         assert_keys(library_list(path, "history", "_"), ["percent-item"])
+
+        }
     }
 }
 
@@ -131,6 +140,7 @@ test "favorite-only item and removal" {
         let tmp = std.r#test.TempDir.with_prefix("library-fav")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path.clone(), .{}) } {
         assert library_init(path)
 
         let metadata = "{\"artist\":\"Example Artist\",\"poster\":\"poster-9\"}"
@@ -164,6 +174,8 @@ test "favorite-only item and removal" {
         assert library_list(path, "history", "").len() == 0u64
         assert library_list(path, "favorites", "").len() == 0u64
         assert library_list(path, "all", "").len() == 0u64
+
+        }
     }
 }
 
@@ -172,6 +184,7 @@ test "persistence, metacharacters, invalid inputs and reinit" {
         let tmp = std.r#test.TempDir.with_prefix("library-persist")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path.clone(), .{}) } {
         assert library_init(path)
 
         let weird_key = "key' OR '1'='1"
@@ -201,5 +214,7 @@ test "persistence, metacharacters, invalid inputs and reinit" {
         assert library_get(path, weird_key).is_none()
         assert_keys(library_list(path, "history", ""), ["movie-1"])
         assert require_record(path, "movie-1").data == "{\"source\":\"local\"}"
+
+        }
     }
 }
