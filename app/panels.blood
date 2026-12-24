@@ -659,12 +659,12 @@ priv fn pn_settings(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
             pn_section_label(mut v, p, "eyebrow", "APPEARANCE")
             v.col("rows", ui.Box { gap: 0.0 }) { mut v =>
                 pn_setting(mut v, p, s, SettingCopy { key: "theme", icon: "circle.lefthalf.filled", title: "Theme",
-                    detail: "Switch between charcoal dark and warm light.",
-                    value: if s.prefs.light { "Light" } else { "Dark" } }, false, .Theme)
+                    detail: "Cycle System, Dark or Light. System follows the macOS appearance.",
+                    value: theme_mode_label(s.prefs.theme_mode, s.prefs.light) }, s.prefs.theme_mode != 0, .Theme)
                 pn_rule(mut v, p, "rule1")
                 pn_setting(mut v, p, s, SettingCopy { key: "motion", icon: "waveform", title: "Reduce motion",
-                    detail: "Use calmer hover, press, and transition motion across the app.",
-                    value: if s.prefs.reduce_motion { "Reduced" } else { "Full" } }, s.prefs.reduce_motion, .Motion)
+                    detail: "Cycle System, Full or Reduced. System follows macOS Reduce Motion.",
+                    value: motion_mode_label(s.prefs.motion_mode, s.prefs.reduce_motion) }, s.prefs.reduce_motion, .Motion)
             }
         }
         v.col("playback", ui.Box { gap: 5.0 }) { mut v =>

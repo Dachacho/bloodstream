@@ -223,6 +223,8 @@ priv fn preview_library(mut s: State) {
 }
 
 priv fn preview_settings(mut s: State) {
+    s.prefs.theme_mode = 2u64
+    s.prefs.motion_mode = 1u64
     s.prefs.light = true
     s.prefs.autoplay = true
     s.prefs.quality = 2u64

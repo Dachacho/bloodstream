@@ -23,6 +23,8 @@ $(APP)/Info.plist: Info.plist | $(BIN)
 $(APP)/Resources/Bloodstream.icns: icon/Bloodstream.icns | $(APP)/Resources
 	cp $< $@
 
+# The player package links AppKit, Foundation and MediaPlayer (-framework MediaPlayer)
+# for the windowed macOS surface, media keys and Now Playing.
 build/engine.o: native/engine.mm native/torrent.h | build
 	$(CXX) $(NATIVE) -fobjc-arc -c $< -o $@
 

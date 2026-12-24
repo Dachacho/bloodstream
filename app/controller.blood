@@ -629,8 +629,22 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
         .Next => {
             if i+BATCH < s.page.items.len() { s.page.offset += BATCH; s.page.feature = 0; show(mut s, mut rt, mut sh) }
         }
-        .Theme => s.prefs.light = !s.prefs.light
-        .Motion => s.prefs.reduce_motion = !s.prefs.reduce_motion
+        .Theme => {
+            s.prefs.theme_mode = next_theme_mode(s.prefs.theme_mode)
+            if s.prefs.theme_mode == 0 {
+                s.system_light = query_system_light()
+                s.prefs.light = false
+            }
+            s.prefs.light = effective_light(s.prefs, s.system_light)
+        }
+        .Motion => {
+            s.prefs.motion_mode = next_motion_mode(s.prefs.motion_mode)
+            if s.prefs.motion_mode == 0 {
+                s.system_reduced = query_system_reduce_motion()
+                s.prefs.reduce_motion = false
+            }
+            s.prefs.reduce_motion = effective_reduced(s.prefs, s.system_reduced)
+        }
         .Safety => s.prefs.safety = (s.prefs.safety + 1) % 3
         .CacheLimit => {
             s.prefs.cache_limit_mb = next_cache_limit(s.prefs.cache_limit_mb)

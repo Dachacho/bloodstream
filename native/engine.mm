@@ -2,13 +2,17 @@
 // policy, arguments, buffer sizing and status reporting are owned by Blood.
 #include "torrent.h"
 #import <AppKit/AppKit.h>
+#import <MediaPlayer/MediaPlayer.h>
 #include <mpv/client.h>
 #include <mpv/stream_cb.h>
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -18,6 +22,18 @@ std::unique_ptr<Torrent> stream;
 std::string failure;
 double position, duration;
 bool windowed;
+
+// Media keys and Now Playing are only wired in windowed mode. Command handlers
+// can run on arbitrary threads, so every handler submits an async mpv command
+// while holding command_mutex; bs_destroy() removes the targets and takes the
+// same lock around mpv_terminate_destroy() so in-flight handlers cannot race.
+std::mutex command_mutex;
+std::string media_title;
+bool paused;
+bool now_playing_active;
+std::chrono::steady_clock::time_point last_now_playing_update;
+bool remote_registered;
+NSMutableArray *remote_registrations;
 
 // libmpv's macvk output dispatches work synchronously to the main thread.
 // Keep AppKit serving events while mpv starts and tears down its surface.
@@ -38,6 +54,114 @@ int withEvents(int (^operation)()) {
     });
     while (dispatch_group_wait(group, DISPATCH_TIME_NOW)) pump();
     return rc;
+}
+
+void sendMpvCommand(const std::vector<std::string> &parts) {
+    std::lock_guard<std::mutex> lock(command_mutex);
+    if (!mpv) return;
+    std::vector<const char *> args;
+    args.reserve(parts.size() + 1);
+    for (const auto &part : parts) args.push_back(part.c_str());
+    args.push_back(nullptr);
+    mpv_command_async(mpv, 0, args.data());
+}
+
+void updateNowPlaying(bool force) {
+    if (!windowed || !now_playing_active) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now - last_now_playing_update < std::chrono::milliseconds(250)) return;
+    last_now_playing_update = now;
+    @autoreleasepool {
+        NSMutableDictionary *info = [NSMutableDictionary dictionary];
+        if (!media_title.empty()) {
+            NSString *title = [[NSString alloc] initWithBytes:media_title.data()
+                length:media_title.size() encoding:NSUTF8StringEncoding];
+            if (title) info[MPMediaItemPropertyTitle] = title;
+        }
+        const double elapsed = (std::isfinite(position) && position > 0.0) ? position : 0.0;
+        const double total = (std::isfinite(duration) && duration > 0.0) ? duration : 0.0;
+        info[MPMediaItemPropertyPlaybackDuration] = @(total);
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(elapsed);
+        info[MPNowPlayingInfoPropertyPlaybackRate] = @(paused ? 0.0 : 1.0);
+        info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
+        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = info;
+    }
+}
+
+void registerRemoteCommand(MPRemoteCommand *command,
+    MPRemoteCommandHandlerStatus (^handler)(MPRemoteCommandEvent *)) {
+    if (!command) return;
+    id target = [command addTargetWithHandler:handler];
+    if (!target) return;
+    if ([command respondsToSelector:@selector(setEnabled:)]) command.enabled = YES;
+    if (!remote_registrations) remote_registrations = [NSMutableArray array];
+    [remote_registrations addObject:@[command, target]];
+}
+
+void setupRemoteCommands() {
+    if (!windowed || remote_registered) return;
+    @autoreleasepool {
+        MPRemoteCommandCenter *center = [MPRemoteCommandCenter sharedCommandCenter];
+        if (!center) return;
+        remote_registered = true;
+        if ([center respondsToSelector:@selector(togglePlayPauseCommand)]) {
+            registerRemoteCommand(center.togglePlayPauseCommand,
+                ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+                    (void)event;
+                    sendMpvCommand({"cycle", "pause"});
+                    return MPRemoteCommandHandlerStatusSuccess;
+                });
+        }
+        if ([center respondsToSelector:@selector(playCommand)]) {
+            registerRemoteCommand(center.playCommand,
+                ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+                    (void)event;
+                    sendMpvCommand({"set", "pause", "no"});
+                    return MPRemoteCommandHandlerStatusSuccess;
+                });
+        }
+        if ([center respondsToSelector:@selector(pauseCommand)]) {
+            registerRemoteCommand(center.pauseCommand,
+                ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+                    (void)event;
+                    sendMpvCommand({"set", "pause", "yes"});
+                    return MPRemoteCommandHandlerStatusSuccess;
+                });
+        }
+        if ([center respondsToSelector:@selector(changePlaybackPositionCommand)]) {
+            registerRemoteCommand(center.changePlaybackPositionCommand,
+                ^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+                    if (![event isKindOfClass:[MPChangePlaybackPositionCommandEvent class]])
+                        return MPRemoteCommandHandlerStatusCommandFailed;
+                    double target = ((MPChangePlaybackPositionCommandEvent *)event).positionTime;
+                    if (!std::isfinite(target) || target < 0.0) target = 0.0;
+                    char offset[64];
+                    std::snprintf(offset, sizeof(offset), "%.3f", target);
+                    sendMpvCommand({"seek", offset, "absolute"});
+                    return MPRemoteCommandHandlerStatusSuccess;
+                });
+        }
+    }
+}
+
+void teardownRemoteCommands() {
+    if (!windowed) return;
+    @autoreleasepool {
+        if (remote_registrations) {
+            for (NSArray *pair in remote_registrations) {
+                if (pair.count >= 2) {
+                    MPRemoteCommand *command = (MPRemoteCommand *)pair[0];
+                    id target = pair[1];
+                    [command removeTarget:target];
+                }
+            }
+            [remote_registrations removeAllObjects];
+        }
+        remote_registrations = nil;
+        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+        remote_registered = false;
+        now_playing_active = false;
+    }
 }
 
 int open_stream(void *opaque, char *, mpv_stream_cb_info *cb) {
@@ -75,6 +199,7 @@ int bs_init(uint32_t headless) {
     }
     mpv = mpv_create();
     if (mpv && std::getenv("BLOODSTREAM_DEBUG")) mpv_request_log_messages(mpv,"warn");
+    if (windowed && mpv) setupRemoteCommands();
     return result(mpv ? 0 : MPV_ERROR_NOMEM);
 }
 int bs_option(const char *k, size_t kn, const char *v, size_t vn) {
@@ -125,6 +250,11 @@ int bs_load(const char *src, size_t n, const char *cache, size_t cn, int index, 
     try {
         std::string path(src,n);
         int rc;
+        if (windowed) {
+            media_title.clear();
+            paused = false;
+            now_playing_active = false;
+        }
         if (torrent) {
             stream = std::make_unique<Torrent>(path, std::string(cache,cn), index,
                 max_dl_kbps, max_ul_kbps, std::string(iface, iface_n));
@@ -139,6 +269,8 @@ int bs_load(const char *src, size_t n, const char *cache, size_t cn, int index, 
             }
             mpv_observe_property(mpv, 1, "time-pos", MPV_FORMAT_DOUBLE);
             mpv_observe_property(mpv, 2, "duration", MPV_FORMAT_DOUBLE);
+            mpv_observe_property(mpv, 3, "media-title", MPV_FORMAT_STRING);
+            mpv_observe_property(mpv, 4, "pause", MPV_FORMAT_FLAG);
             const char *load[] = {"loadfile",path.c_str(),nullptr};
             return mpv_command(mpv,load);
         });
@@ -164,11 +296,30 @@ int bs_step() {
     }
     if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
         const auto *property = static_cast<mpv_event_property *>(event->data);
-        if (property->format == MPV_FORMAT_DOUBLE && property->data) {
-            (event->reply_userdata == 1 ? position : duration) = *static_cast<double *>(property->data);
-            if (event->reply_userdata == 2 && stream && duration >= 1)
+        bool dirty = false;
+        bool force = false;
+        if (event->reply_userdata == 1 && property->format == MPV_FORMAT_DOUBLE && property->data) {
+            position = *static_cast<double *>(property->data);
+            dirty = true;
+        } else if (event->reply_userdata == 2 && property->format == MPV_FORMAT_DOUBLE && property->data) {
+            duration = *static_cast<double *>(property->data);
+            dirty = true;
+            force = true;
+            if (stream && duration >= 1)
                 stream->setRate(static_cast<uint64_t>(stream->size() / duration));
+        } else if (event->reply_userdata == 3 && property->format == MPV_FORMAT_STRING && property->data) {
+            const char *value = *static_cast<char **>(property->data);
+            media_title = value ? value : "";
+            now_playing_active = true;
+            dirty = true;
+            force = true;
+        } else if (event->reply_userdata == 4 && property->format == MPV_FORMAT_FLAG && property->data) {
+            paused = *static_cast<int *>(property->data) != 0;
+            now_playing_active = true;
+            dirty = true;
+            force = true;
         }
+        if (windowed && dirty) updateNowPlaying(force);
     }
     return 0;
 }
@@ -181,9 +332,13 @@ uint64_t bs_message(void *out, size_t len) {
     return count;
 }
 void bs_destroy() {
+    teardownRemoteCommands();
     if (stream) stream->cancel();
-    if (mpv) withEvents(^int { mpv_terminate_destroy(mpv); return 0; });
-    mpv = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(command_mutex);
+        if (mpv) withEvents(^int { mpv_terminate_destroy(mpv); return 0; });
+        mpv = nullptr;
+    }
     stream.reset();
 }
 }
