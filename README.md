@@ -43,7 +43,14 @@ make -j4
 open Bloodstream.app
 ```
 
-The build creates `Bloodstream.app` with four Blood executables, the icon and Info.plist, and signs it ad hoc. It loads Homebrew mpv and libtorrent dylibs at runtime. There is no Developer ID, notarization, sandbox or App Store packaging.
+The build creates `Bloodstream.app` with four Blood executables, the icon and Info.plist, and signs it ad hoc. A plain `make -j4` development build loads Homebrew mpv and libtorrent dylibs at runtime. To make a self-contained app for Apple Silicon Macs without Homebrew, run:
+
+```sh
+make bundle   # build, copy mpv/libtorrent + transitive dylibs into Contents/Frameworks, rewrite @loader_path refs, re-sign
+make dist     # bundle and create build/Bloodstream-0.2.0-arm64.zip
+```
+
+`make bundle` copies all non-system dylibs into `Bloodstream.app/Contents/Frameworks`, rewrites install names and references to `@loader_path` (removing `/opt/homebrew` and `/usr/local` references and rpaths), ad-hoc signs every bundled dylib and the app, and is safe to rerun. `make smoke` tests the bundled app. There is no Developer ID, notarization, sandbox or App Store packaging.
 
 Run these targets separately; Blood owns each package's build store and does not tolerate concurrent builds in one package:
 

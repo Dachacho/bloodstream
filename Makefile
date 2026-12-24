@@ -7,8 +7,10 @@ BREW := /opt/homebrew
 LTFLAGS := $(shell pkg-config --cflags libtorrent-rasterbar)
 NATIVE := -std=c++17 -O2 -Wall -Wextra -I$(BREW)/include -Inative
 MODULES := app addons posters player
+VERSION := 0.2.0
+DIST := build/Bloodstream-$(VERSION)-arm64.zip
 
-.PHONY: all run check test smoke $(MODULES)
+.PHONY: all run check test smoke bundle dist $(MODULES)
 all: $(MODULES) $(APP)/Info.plist $(APP)/Resources/Bloodstream.icns
 	codesign --force --sign - Bloodstream.app
 
@@ -50,7 +52,16 @@ test: player/build/libengine.a build/offline
 build/fixture.mp4: | build
 	ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc2=duration=4:size=640x360:rate=24' -c:v mpeg4 -an -y $@
 
-smoke: all build/fixture.mp4 build/offline
+bundle: all
+	./scripts/bundle_dylibs.sh
+
+dist: bundle
+	mkdir -p build
+	rm -f "$(DIST)"
+	ditto -c -k --keepParent Bloodstream.app "$(DIST)"
+	@echo "Created $(DIST)"
+
+smoke: bundle build/fixture.mp4 build/offline
 	codesign --verify --deep --strict Bloodstream.app
 	$(BIN)/bloodstream-player --headless --start 1 --subtitle "$(CURDIR)/tests/fixture.srt" -- "$(CURDIR)/build/fixture.mp4" > build/playback.log
 	grep -q '^FINISHED' build/playback.log
