@@ -15,6 +15,9 @@ pub struct Options {
     pub title: str = ""
     pub subtitle: str = ""
     pub headless: bool = false
+    pub max_dl_kbps: u64 = 0
+    pub max_ul_kbps: u64 = 0
+    pub net_interface: str = ""
 }
 
 priv fn value_after(args: [str], i: u64, name: str) -> str fails { UsageError } {
@@ -75,6 +78,28 @@ priv fn validate_http_url(url: str, scheme_len: u64) fails { UsageError } {
     }
     if host_len == 0 {
         fail UsageError { message: "invalid URL: $url" }
+    }
+}
+
+priv fn parse_limit(raw: str, label: str) -> u64 fails { UsageError } {
+    let n: u64 = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail UsageError { message: "invalid $label: $raw" },
+    }
+    n
+}
+
+/// Validates a network interface name or address. Empty means automatic.
+pub fn validate_interface(value: str) fails { UsageError } {
+    if value.is_empty() { return }
+    let k: u64 = 0
+    while k < value.len() {
+        let c: u8 = value.byte(k)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == ':' || c == '-'
+        if !ok {
+            fail UsageError { message: "invalid network interface: $value (allowed: letters, digits, . _ : -)" }
+        }
+        k += 1
     }
 }
 
@@ -178,6 +203,25 @@ pub fn parse(args: [str]) -> Options fails { UsageError } {
             let value = value_after(args, i, arg)?
             validate_subtitle(value)?
             opts.subtitle = value
+            i += 2
+            continue
+        }
+        if arg == "--max-dl-kbps" {
+            let raw = value_after(args, i, arg)?
+            opts.max_dl_kbps = parse_limit(raw, "download limit")?
+            i += 2
+            continue
+        }
+        if arg == "--max-ul-kbps" {
+            let raw = value_after(args, i, arg)?
+            opts.max_ul_kbps = parse_limit(raw, "upload limit")?
+            i += 2
+            continue
+        }
+        if arg == "--interface" {
+            let value = value_after(args, i, arg)?
+            validate_interface(value)?
+            opts.net_interface = value
             i += 2
             continue
         }

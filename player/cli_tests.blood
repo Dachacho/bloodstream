@@ -19,6 +19,9 @@ test "parse defaults with minimal arguments" {
     assert opts.title == ""
     assert opts.subtitle == ""
     assert !opts.headless
+    assert opts.max_dl_kbps == 0
+    assert opts.max_ul_kbps == 0
+    assert opts.net_interface == ""
 }
 
 test "parse every option" {
@@ -29,6 +32,9 @@ test "parse every option" {
             "--start", "42.25",
             "--title", "My Movie",
             "--subtitle", "https://example.com/en.vtt",
+            "--max-dl-kbps", "25600",
+            "--max-ul-kbps", "1024",
+            "--interface", "utun4",
             "--headless",
             "--",
             "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
@@ -42,6 +48,9 @@ test "parse every option" {
     assert opts.start_set
     assert opts.title == "My Movie"
     assert opts.subtitle == "https://example.com/en.vtt"
+    assert opts.max_dl_kbps == 25600
+    assert opts.max_ul_kbps == 1024
+    assert opts.net_interface == "utun4"
     assert opts.headless
     assert opts.source.starts_with("magnet:?xt=")
 }
@@ -116,6 +125,52 @@ test "rejects invalid start time" {
     assert error_of(["--start", "NaN", "--", "/a.mkv"]).contains("finite")
     assert error_of(["--start", "inf", "--", "/a.mkv"]).contains("finite")
     assert error_of(["--start", "0", "--", "/a.mkv"]) == ""
+}
+
+test "parse validates network limits and interface" {
+    let limited = try {
+        parse(["--max-dl-kbps", "5120", "--max-ul-kbps", "250", "--interface", "en0", "--", "/movie.mkv"])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert limited.max_dl_kbps == 5120
+    assert limited.max_ul_kbps == 250
+    assert limited.net_interface == "en0"
+    let zero = try {
+        parse(["--max-dl-kbps", "0", "--max-ul-kbps", "0", "--", "/movie.mkv"])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert zero.max_dl_kbps == 0 && zero.max_ul_kbps == 0
+    let address = try {
+        parse(["--interface", "fe80::1", "--", "/movie.mkv"])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert address.net_interface == "fe80::1"
+    let loopback = try {
+        parse(["--interface", "127.0.0.1", "--", "/movie.mkv"])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert loopback.net_interface == "127.0.0.1"
+}
+
+test "rejects invalid network limits and interfaces" {
+    assert error_of(["--max-dl-kbps"]).contains("requires a value")
+    assert error_of(["--max-ul-kbps"]).contains("requires a value")
+    assert error_of(["--interface"]).contains("requires a value")
+    assert error_of(["--interface", "", "--", "/a.mkv"]).contains("non-empty")
+    assert error_of(["--max-dl-kbps", "abc", "--", "/a.mkv"]).contains("download limit")
+    assert error_of(["--max-dl-kbps", "-1", "--", "/a.mkv"]).contains("download limit")
+    assert error_of(["--max-dl-kbps", "1.5", "--", "/a.mkv"]).contains("download limit")
+    assert error_of(["--max-dl-kbps", "18446744073709551616", "--", "/a.mkv"]).contains("download limit")
+    assert error_of(["--max-ul-kbps", "abc", "--", "/a.mkv"]).contains("upload limit")
+    assert error_of(["--max-ul-kbps", "-5", "--", "/a.mkv"]).contains("upload limit")
+    assert error_of(["--interface", "en0 bad", "--", "/a.mkv"]).contains("invalid network interface")
+    assert error_of(["--interface", "en0/1", "--", "/a.mkv"]).contains("invalid network interface")
+    assert error_of(["--interface", "en0;rm", "--", "/a.mkv"]).contains("invalid network interface")
+    assert error_of(["--interface", "utun\\4", "--", "/a.mkv"]).contains("invalid network interface")
 }
 
 test "rejects unsupported or malformed sources" {

@@ -110,9 +110,12 @@ pub enum Msg {
     SeeAll(u64)
     Safety
     CacheLimit
+    DownloadLimit
+    UploadLimit
+    NetInterface(str)
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 pub struct Preferences {
     pub light: bool = false
     pub autoplay: bool = false
@@ -123,6 +126,11 @@ pub struct Preferences {
     pub safety: u64 = 0
     // 0 = unlimited, otherwise maximum disk cache in MiB.
     pub cache_limit_mb: u64 = 2048
+    // 0 = unlimited, otherwise torrent bandwidth cap in KiB/s.
+    pub max_dl_kbps: u64 = 0
+    pub max_ul_kbps: u64 = 0
+    // Empty = automatic/default interface; otherwise e.g. "en0" or "utun4".
+    pub net_interface: str = ""
 }
 
 pub struct HomeState {
@@ -226,6 +234,41 @@ pub fn next_cache_limit(mb: u64) -> u64 {
     2048
 }
 
+pub fn rate_label(kbps: u64) -> str {
+    if kbps == 0 { return "Unlimited" }
+    if kbps % 1024 == 0 { return "${kbps / 1024} MB/s" }
+    "$kbps KB/s"
+}
+
+pub fn next_dl_limit(kbps: u64) -> u64 {
+    let choices: Vec<u64> = [0, 5120, 10240, 25600]
+    for i in 0..choices.len() {
+        if choices[i] == kbps { return choices[(i + 1) % choices.len()] }
+    }
+    0
+}
+
+pub fn next_ul_limit(kbps: u64) -> u64 {
+    let choices: Vec<u64> = [0, 250, 1024, 5120]
+    for i in 0..choices.len() {
+        if choices[i] == kbps { return choices[(i + 1) % choices.len()] }
+    }
+    0
+}
+
+/// Interface names and IP addresses accepted by libtorrent; empty = automatic.
+pub fn valid_interface(value: str) -> bool {
+    let i: u64 = 0
+    while i < value.len() {
+        let c: u8 = value.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == ':' || c == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
 pub fn rank_prefs(prefs: Preferences) -> RankPrefs {
     let safety = match prefs.safety {
         1 => Safety.Strict,
@@ -259,6 +302,15 @@ test "settings and titles saved before the artwork update still open" {
     assert rank_prefs(prefs).resolution == 2 && rank_prefs(prefs).safety == Safety.Balanced
     assert rank_prefs(Preferences { safety: 1 }).safety == Safety.Strict
     assert rank_prefs(Preferences { safety: 2 }).safety == Safety.Off
+    assert prefs.max_dl_kbps == 0 && prefs.max_ul_kbps == 0 && prefs.net_interface == ""
+    assert rate_label(0) == "Unlimited" && rate_label(5120) == "5 MB/s" && rate_label(250) == "250 KB/s"
+    assert next_dl_limit(0) == 5120 && next_dl_limit(5120) == 10240 && next_dl_limit(25600) == 0
+    assert next_ul_limit(0) == 250 && next_ul_limit(250) == 1024 && next_ul_limit(5120) == 0
+    assert valid_interface("") && valid_interface("en0") && valid_interface("utun4")
+    assert valid_interface("127.0.0.1") && valid_interface("fe80::1")
+    assert !valid_interface("en0 bad") && !valid_interface("en0/1") && !valid_interface("en0;rm")
+    let network = std.json.decode<Preferences>("{\"max_dl_kbps\":10240,\"max_ul_kbps\":250,\"net_interface\":\"utun4\"}")?
+    assert network.max_dl_kbps == 10240 && network.max_ul_kbps == 250 && network.net_interface == "utun4"
     let item = std.json.decode<Item>("{\"key\":\"one\",\"title\":\"Old\",\"type\":\"movie\",\"id\":\"\",\"poster\":\"\",\"description\":\"\",\"year\":\"\",\"source\":\"\",\"index\":-1,\"url\":\"\",\"genres\":[]}")?
     assert item.title == "Old" && item.backdrop.is_empty()
 }

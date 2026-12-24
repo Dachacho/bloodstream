@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -41,6 +42,53 @@ void check(bool cond, std::string const& what) {
         std::cerr << "FAIL: " << what << "\n";
         ++g_failures;
     }
+}
+
+std::map<std::string, std::string> parseStats(std::string const& line) {
+    std::map<std::string, std::string> fields;
+    size_t i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && line[i] == ' ') ++i;
+        size_t j = i;
+        while (j < line.size() && line[j] != ' ') ++j;
+        if (j > i) {
+            std::string token = line.substr(i, j - i);
+            auto eq = token.find('=');
+            if (eq != std::string::npos) fields[token.substr(0, eq)] = token.substr(eq + 1);
+        }
+        i = j;
+    }
+    return fields;
+}
+
+bool parseU64(std::string const& text, uint64_t& out) {
+    if (text.empty()) return false;
+    uint64_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + static_cast<uint64_t>(c - '0');
+    }
+    out = value;
+    return true;
+}
+
+void checkStatsShape(Torrent const& t, std::string const& context) {
+    const std::string line = t.stats();
+    auto fields = parseStats(line);
+    check(fields.size() == 5, context + ": stats has five key=value fields: " + line);
+    for (char const* key : {"peers", "dl_kbps", "ul_kbps", "buf_pct"}) {
+        uint64_t value = 0;
+        check(fields.count(key) == 1 && parseU64(fields[key], value),
+            context + ": numeric field " + key + " in: " + line);
+        if (std::string(key) == "buf_pct") {
+            check(value <= 100, context + ": buf_pct within 0..100: " + line);
+        }
+    }
+    check(fields.count("state") == 1, context + ": state field in: " + line);
+    const std::string state = fields["state"];
+    check(state == "searching" || state == "buffering" || state == "downloading"
+        || state == "buffered" || state == "idle" || state == "error",
+        context + ": known state in: " + line);
 }
 
 std::vector<char> makeData(size_t n, uint32_t seed) {
@@ -211,11 +259,11 @@ int main(int argc, char **argv) {
         char eof_byte = 0;
         check(t.read(&eof_byte, 1) == 0, "magnet: read at EOF returns 0");
 
-        std::string s = t.stats();
-        check(!s.empty() && s.find("download") != std::string::npos
-            && s.find("peers") != std::string::npos && s.find("buffer") != std::string::npos,
-            "magnet: stats line is readable: " + s);
-        std::cout << "stats: " << s << "\n";
+        checkStatsShape(t, "magnet");
+        auto magnet_stats = parseStats(t.stats());
+        check(magnet_stats["state"] == "idle" && magnet_stats["buf_pct"] == "0",
+            "magnet: stats at EOF report idle/buf_pct=0: " + t.stats());
+        std::cout << "stats: " << t.stats() << "\n";
     } catch (std::exception const& e) {
         check(false, std::string("magnet streaming threw: ") + e.what());
     }
@@ -264,6 +312,12 @@ int main(int argc, char **argv) {
         }
         check(off == static_cast<int64_t>(video.size()) && got == video,
             "preseed: read all bytes from preseeded cache");
+        checkStatsShape(t, "preseed");
+        auto preseed_stats = parseStats(t.stats());
+        check(preseed_stats["state"] == "idle" && preseed_stats["buf_pct"] == "0"
+            && preseed_stats["peers"] == "0" && preseed_stats["dl_kbps"] == "0"
+            && preseed_stats["ul_kbps"] == "0",
+            "preseed: offline stats at EOF are deterministic: " + t.stats());
     } catch (std::exception const& e) {
         check(false, std::string("preseed .torrent threw: ") + e.what());
     }
@@ -324,9 +378,51 @@ int main(int argc, char **argv) {
             auto elapsed = std::chrono::steady_clock::now() - start;
             check(result.load() == -1, "cancel: blocked read returns -1");
             check(elapsed < 2s, "cancel: blocked read unblocks promptly");
+            checkStatsShape(t, "cancel");
+            auto cancel_stats = parseStats(t.stats());
+            check(cancel_stats["state"] == "idle", "cancel: stats report idle: " + t.stats());
         } catch (std::exception const& e) {
             check(false, std::string("cancel test threw: ") + e.what());
         }
+    }
+
+    // 7) Non-zero bandwidth limits initialize cleanly offline.
+    {
+        try {
+            Torrent t(metainfo, preseed_cache.string(), -1, 5120, 250, "");
+            check(t.size() == static_cast<int64_t>(video.size()), "limits: video size with rate limits");
+            checkStatsShape(t, "limits");
+        } catch (std::exception const& e) {
+            check(false, std::string("limits test threw: ") + e.what());
+        }
+    }
+
+    // 8) A syntactically valid interface is accepted for preseeded playback.
+    {
+        try {
+            Torrent t(metainfo, preseed_cache.string(), -1, 10240, 1024, "127.0.0.1");
+            check(t.size() == static_cast<int64_t>(video.size()), "interface: video size with loopback binding");
+            char first = 0;
+            check(t.read(&first, 1) == 1 && first == video[0], "interface: read with loopback binding");
+        } catch (std::exception const& e) {
+            check(false, std::string("valid interface test threw: ") + e.what());
+        }
+    }
+
+    // 9) Malformed interface strings are rejected before touching the cache or session.
+    {
+        fs::path bad_cache = root / "bad-interface-cache";
+        bool threw = false;
+        std::string message;
+        try {
+            Torrent t(metainfo, bad_cache.string(), -1, 0, 0, "en0 bad;rm");
+        } catch (std::runtime_error const& e) {
+            threw = true;
+            message = e.what();
+        }
+        check(threw && message.find("interface") != std::string::npos,
+            "malformed interface is rejected clearly: " + message);
+        check(!fs::exists(bad_cache), "malformed interface rejected before cache creation");
     }
 
     std::error_code ec;

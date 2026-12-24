@@ -547,6 +547,35 @@ priv fn pn_settings(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                     value: if s.prefs.autoplay { "On" } else { "Off" } }, s.prefs.autoplay, .Autoplay)
             }
         }
+        v.col("network", ui.Box { gap: 5.0 }) { mut v =>
+            pn_section_label(mut v, p, "eyebrow", "NETWORK")
+            v.col("rows", ui.Box { gap: 0.0 }) { mut v =>
+                pn_setting(mut v, p, s, SettingCopy { key: "download-limit", icon: "arrow.down.circle", title: "Download limit",
+                    detail: "Cap torrent download speed.",
+                    value: rate_label(s.prefs.max_dl_kbps) }, s.prefs.max_dl_kbps != 0, .DownloadLimit)
+                pn_rule(mut v, p, "rule-dl")
+                pn_setting(mut v, p, s, SettingCopy { key: "upload-limit", icon: "arrow.up.circle", title: "Upload limit",
+                    detail: "Cap torrent upload speed.",
+                    value: rate_label(s.prefs.max_ul_kbps) }, s.prefs.max_ul_kbps != 0, .UploadLimit)
+                pn_rule(mut v, p, "rule-ul")
+                let interface_row = v.style(ui.Style { radius: 10.0, bg: .Some(p.bg) })
+                let edit = v.style(ui.Style {
+                    bg: .Some(p.panel), color: .Some(p.ink), radius: 8.0, border_w: 1.0,
+                    border: .Some(p.line), font: face(12.5, ui.FACE_MEDIUM),
+                    pad: ui.Insets.xy(10.0, 0.0),
+                })
+                v.row("interface", ui.Box { style: interface_row, align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+                    pn_symbol(mut v, "icon", "network", 15.0, p.quiet)
+                    v.col("copy", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        label(mut v, "title", "Network interface", 14.5, ui.FACE_SEMIBOLD, p.ink)
+                        label(mut v, "detail", "Optional interface or IP to bind torrent traffic (blank = automatic, e.g. utun4 or en0).", 12.5, ui.FACE_REGULAR, p.quiet)
+                    }
+                    v.field("net-interface", "Automatic", s.prefs.net_interface, ui.FieldSpec {
+                        w: .Fixed(150.0), h: .Fixed(34.0), style: edit,
+                    }) { move value => .NetInterface(move value) }
+                }
+            }
+        }
         v.col("storage", ui.Box { gap: 5.0 }) { mut v =>
             pn_section_label(mut v, p, "eyebrow", "PRIVACY & STORAGE")
             v.col("rows", ui.Box { gap: 0.0 }) { mut v =>

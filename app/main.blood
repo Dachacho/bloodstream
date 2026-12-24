@@ -16,7 +16,8 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
     let changed = !s.pending.is_empty()
     let pending: Vec<Msg> = std.mem.replace(mut s.pending, [])
     for event in move pending {
-        if event is .Theme | .Autoplay | .Quality | .Motion | .Safety | .CacheLimit {
+        if event is .Theme | .Autoplay | .Quality | .Motion | .Safety | .CacheLimit
+            | .DownloadLimit | .UploadLimit | .NetInterface(_) {
             let theme = event is .Theme
             act(mut s, mut rt, mut sh, move event)
             if theme { let _ = sh.set_theme(if s.prefs.light { .Light } else { .Dark }) }
@@ -92,7 +93,9 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
                     s.error = "Could not save playback progress."
                 }
             }
-            s.status = "${short(media.title, 28)}    ${clock(rt.session.position)} / ${clock(rt.session.duration)}    ${rt.session.stats}"
+            s.status = "${short(media.title, 28)}    ${clock(rt.session.position)} / ${clock(rt.session.duration)}"
+            let summary = stats_summary(rt.session.torrent_stats)
+            if !summary.is_empty() { s.status = "${s.status}    $summary" }
         }
         if !child_running(rt.player) {
             s.playing = false
@@ -122,6 +125,7 @@ priv fn run(mut rt: Runtime, capture: str, route: str, select: Option<u64>) -> u
     let s = State {}
     let json = std.sys.Fs.read_text("${rt.root}/settings.json") ?? "{}"
     s.prefs = std.json.decode<Preferences>(json) ?? Preferences {}
+    if !valid_interface(s.prefs.net_interface) { s.prefs.net_interface = "" }
     let sh = ui.Window.open(1200.0, 812.0, "Bloodstream", if s.prefs.light { .Light } else { .Dark }, mode)
     if !sh.is_open() { return 2 }
     defer sh.close()

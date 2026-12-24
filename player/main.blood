@@ -5,7 +5,8 @@ pub extern service Player {
     fn init(headless: u32) -> i32 = "bs_init"
     fn option(name: [u8], value: [u8]) -> i32 = "bs_option"
     fn file_option(name: [u8], value: [u8]) -> i32 = "bs_file_option"
-    fn load(source: [u8], cache: [u8], index: i32, torrent: u32) -> i32 = "bs_load"
+    fn load(source: [u8], cache: [u8], index: i32, torrent: u32,
+        max_dl_kbps: u64, max_ul_kbps: u64, interface: [u8]) -> i32 = "bs_load"
     fn step() -> i32 = "bs_step"
     fn position() -> f64 = "bs_position"
     fn duration() -> f64 = "bs_duration"
@@ -149,9 +150,12 @@ priv fn load_media(opts: player.cli.Options, cache: str) -> bool needs { std.sys
             return false
         }
         if data.is_empty() { emit_error("Empty torrent file"); return false }
-        Player.load(data.view_of(), cache, opts.index, 1)
+        Player.load(data.view_of(), cache, opts.index, 1,
+            opts.max_dl_kbps, opts.max_ul_kbps, opts.net_interface)
     } else {
-        Player.load(opts.source, cache, opts.index, if opts.source.starts_with("magnet:?") { 1 } else { 0 })
+        Player.load(opts.source, cache, opts.index,
+            if opts.source.starts_with("magnet:?") { 1 } else { 0 },
+            opts.max_dl_kbps, opts.max_ul_kbps, opts.net_interface)
     }
     if rc < 0 {
         emit_error_from_engine("failed to load source")
