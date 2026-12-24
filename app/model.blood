@@ -30,6 +30,10 @@ pub struct Item {
     pub catalog_count: u64 = 0
     pub health: str = ""
     pub health_detail: str = ""
+    // Add-on management metadata. Legacy JSON without these fields keeps an
+    // add-on enabled and without a configuration page.
+    pub enabled: bool = true
+    pub configure_url: str = ""
 }
 
 // A Home shelf is served by the add-on engine's `home` action (or by the
@@ -110,6 +114,9 @@ pub enum Msg {
     SeeAll(u64)
     Safety
     CacheLimit
+    ToggleAddon(u64)
+    MoveAddon { index: u64, up: bool }
+    ConfigureAddon(u64)
 }
 
 @derive(std.Json, Copy)
@@ -190,6 +197,67 @@ pub fn short(text: str, n: u64) -> str {
     "${text[0..text.floor_char_boundary(n)]}…"
 }
 
+priv fn browser_loopback(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if h.starts_with("[") && h.ends_with("]") && h.len() > 2 {
+        h = h[1..h.len() - 1].clone()
+    }
+    while h.ends_with(".") && h.len() > 1 {
+        h = h[0..h.len() - 1].clone()
+    }
+    if h == "localhost" || h.ends_with(".localhost") { return true }
+    if h.starts_with("127.") { return true }
+    if h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "::ffff:127.0.0.1" { return true }
+    false
+}
+
+priv fn browser_host(authority: str) -> str {
+    if authority.starts_with("[") {
+        for i in 1..authority.len() {
+            if authority.byte(i) == 93u8 { return authority[1..i].clone() }
+        }
+        return ""
+    }
+    for i in 0..authority.len() {
+        if authority.byte(i) == 58u8 { return authority[0..i].clone() }
+    }
+    authority.clone()
+}
+
+// Only HTTPS and loopback HTTP URLs with a clean authority may be opened in
+// the user's default browser. Rejects arbitrary schemes, credentials and
+// whitespace/control characters.
+pub fn browser_url_valid(raw: str) -> bool {
+    if raw.len() == 0 || raw.trim().len() != raw.len() { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 || b == 34u8 || b == 60u8 || b == 62u8 { return false }
+    }
+    let lower = std.text.ascii_lower_str(raw)
+    let scheme_len = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return false
+    }
+    if raw.len() <= scheme_len { return false }
+    let rest = raw[scheme_len..raw.len()]
+    let auth_end = for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { break i }
+    } else {
+        rest.len()
+    }
+    if auth_end == 0 { return false }
+    let authority = rest[0..auth_end].clone()
+    if authority.contains("@") { return false }
+    let host = browser_host(authority)
+    if host.len() == 0 { return false }
+    if scheme_len == 7u64 && !browser_loopback(host) { return false }
+    true
+}
+
 // Prefer a word boundary for two-line copy without letting a long first
 // word collapse the preview to a single syllable.
 pub fn excerpt(text: str, n: u64) -> str {
@@ -261,6 +329,26 @@ test "settings and titles saved before the artwork update still open" {
     assert rank_prefs(Preferences { safety: 2 }).safety == Safety.Off
     let item = std.json.decode<Item>("{\"key\":\"one\",\"title\":\"Old\",\"type\":\"movie\",\"id\":\"\",\"poster\":\"\",\"description\":\"\",\"year\":\"\",\"source\":\"\",\"index\":-1,\"url\":\"\",\"genres\":[]}")?
     assert item.title == "Old" && item.backdrop.is_empty()
+    assert item.enabled && item.configure_url.is_empty()
+}
+
+test "add-on configure URLs only allow HTTPS or loopback HTTP" {
+    let keys = std.json.decode<Item>("{\"key\":\"addon\",\"title\":\"Addon\",\"url\":\"https://x.example/manifest.json\"}")?
+    assert keys.enabled && keys.configure_url.is_empty()
+    assert std.json.encode(Item { key: "k", enabled: false, configure_url: "https://x.example/configure" }).contains("\"enabled\":false")
+    assert browser_url_valid("https://example.com/configure")
+    assert browser_url_valid("http://localhost:8080/configure")
+    assert browser_url_valid("http://127.0.0.1:9000/configure?token=1")
+    assert browser_url_valid("http://[::1]:8080/configure")
+    assert !browser_url_valid("http://example.com/configure")
+    assert !browser_url_valid("http://126.0.0.1/configure")
+    assert !browser_url_valid("ftp://example.com/configure")
+    assert !browser_url_valid("javascript:alert(1)")
+    assert !browser_url_valid("file:///Applications/Calculator.app")
+    assert !browser_url_valid("https://user:pass@example.com/configure")
+    assert !browser_url_valid("https://example.com/a b")
+    assert !browser_url_valid("https://example.com/\nconfigure")
+    assert !browser_url_valid("")
 }
 
 // Use only local genre matches. Keep the provider order for ties and put

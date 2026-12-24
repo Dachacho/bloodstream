@@ -7,7 +7,7 @@ Bloodstream is an account-free macOS **streaming client** written in [Blood](htt
 Open `Bloodstream.app`. The default room is **Home**, a streaming dashboard with Continue Watching plus shelves built from Cinemeta and installed catalog add-ons. Primary rooms are **Home, Movies, Series, Library, Add-ons, Settings**.
 
 - **Home:** page through shelves with the chevrons or open **See all**. Clicking a title opens the detail page. Continue Watching comes from the local library.
-- **Add-ons:** paste a trusted Stremio-compatible manifest URL and click **Install**. HTTPS and loopback HTTP manifests are accepted. Installed add-ons show resource/type/catalog badges and manifest health. Two official Stremio add-ons verified with this build:
+- **Add-ons:** paste a trusted Stremio-compatible manifest URL and click **Install**. HTTPS and loopback HTTP manifests are accepted. Installed add-ons show resource/type/catalog badges and manifest health, and can be enabled or disabled, reordered with **Move Up** / **Move Down**, or opened via **Configure** when the manifest advertises `behaviorHints.configurable`. Disabled add-ons stay installed and visible here but are skipped for Home, catalogs, streams and subtitles. Two official Stremio add-ons verified with this build:
   - **Public Domain Movies** — `https://caching.stremio.net/publicdomainmovies.now.sh/manifest.json` (public-domain film catalog and torrent streams; peer availability varies).
   - **OpenSubtitles v3** — `https://opensubtitles-v3.strem.io/manifest.json` (subtitle lookup for movies and series).
 
@@ -21,13 +21,13 @@ The visual system uses warm ink and vermilion accents, a hand-drawn canvas brand
 
 ## Add-ons and streams
 
-The Blood add-on engine reads Cinemeta and installed manifests: string or object resources with per-resource type/ID-prefix matching, multiple catalogs per add-on, catalog names/extras/genres, search, genre and skip pagination. Catalogs are fetched through `browse`; compatibility summaries come from `diagnose`/`doctor`; Home shelves come from the `home` action.
+The Blood add-on engine reads Cinemeta and installed manifests: string or object resources with per-resource type/ID-prefix matching, multiple catalogs per add-on, catalog names/extras/genres, search, genre and skip pagination. Catalogs are fetched through `browse`; compatibility summaries come from `diagnose`/`doctor`; Home shelves come from the `home` action. Installed add-on metadata in `addons.json` records `enabled` and `configurable` flags and preserves array order as priority; `toggle` and `move` actions update it persistently. For configurable add-ons, a `configure_url` ending in `/configure` is derived only from HTTPS or loopback HTTP manifest URLs and opened through `/usr/bin/open` with fixed argv and no shell.
 
 Streams support direct HTTP(S) URLs, magnet URLs, and info hashes with optional sources and file index. Raw stream hints populate seeds/peers, file size, filename and cached state. When a stream add-on provides only an info hash or trackerless magnet, Bloodstream adds four public BitTorrent trackers for peer discovery. Subtitle add-ons are queried on demand.
 
 ## Local data, caches, and network access
 
-`~/Library/Application Support/Bloodstream/` holds the SQLite library (`library.sqlite`), installed add-on manifests and tokens (`addons.json`), and preferences (`settings.json`). These files can contain titles, source URLs and manifest tokens in plaintext. Source URLs are also passed to helpers as process arguments. **Settings → Now-playing privacy** pauses new history writes and resume lookups for the current session; it does not erase earlier activity.
+`~/Library/Application Support/Bloodstream/` holds the SQLite library (`library.sqlite`), installed add-on manifests, order and tokens (`addons.json`), and preferences (`settings.json`). These files can contain titles, source URLs and manifest tokens in plaintext. Source URLs are also passed to helpers as process arguments. **Settings → Now-playing privacy** pauses new history writes and resume lookups for the current session; it does not erase earlier activity.
 
 `~/Library/Caches/Bloodstream/Posters/` holds 320×480 poster textures, `Backdrops/` holds 1344×480 spotlight stills, and `Torrents/` holds libtorrent piece data. Torrent files persist per info hash. The default **Cache limit** is 2 GB, configurable to Unlimited, 512 MB, 1 GB, 2 GB, 5 GB or 10 GB. When over budget, Bloodstream removes the least-recently-modified torrent info-hash folders (never active playback) and oldest artwork files; LRU order uses filesystem modification time because Blood's std filesystem layer does not expose atime. Budget enforcement runs at startup, when opening Settings, after catalog loads and after playback stops. **Clear cache** requires a second confirmation while playback is stopped and deletes only these three cache folders; library and settings remain.
 

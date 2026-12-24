@@ -296,6 +296,26 @@ priv fn pn_addon_badge(mut v: ui.View<Msg>, p: Palette, key: u64, text: str) {
     }
 }
 
+priv fn pn_addon_action(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    text: str,
+    accent: bool,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        radius: 7.0, bg: .Some(p.panel), hover_bg: .Some(p.hover),
+        pressed_opacity: .Some(0.7), border_w: 1.0, border: .Some(p.line), animate: true,
+    })
+    v.row(key, ui.Box {
+        w: .Hug, h: .Fixed(28.0), style: st, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
+    }) { mut v =>
+        v.on_click(move msg)
+        label(mut v, "label", text, 11.5, ui.FACE_SEMIBOLD, if accent { p.accent } else { p.ink })
+    }
+}
+
 priv fn pn_addon_row(
     mut v: ui.View<Msg>,
     p: Palette,
@@ -304,11 +324,12 @@ priv fn pn_addon_row(
     row: ui.StyleId,
     width: f32,
 ) {
-    let tone = addon_health_tone(item)
+    let tone = if item.enabled { addon_health_tone(item) } else { 0u8 }
     let hcolor = pn_addon_health_color(p, tone)
     let badges = addon_badges(item)
     let desc = item.description.trim()
     let url = item.url.trim()
+    let configure = item.configure_url.trim().clone()
     v.col_ix(i, ui.Box {
         w: .Fixed(width), style: row, gap: 10.0, pad: ui.Insets.xy(14.0, 13.0),
     }) { mut v =>
@@ -349,7 +370,8 @@ priv fn pn_addon_row(
                 }) { mut v =>
                     let dot = v.style(ui.Style { radius: 3.5, bg: .Some(hcolor) })
                     v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot })
-                    label(mut v, "label", addon_health_label(item), 10.5, ui.FACE_BOLD,
+                    let status_text = if item.enabled { addon_health_label(item) } else { "Disabled" }
+                    label(mut v, "label", status_text, 10.5, ui.FACE_BOLD,
                         if tone == 0u8 { p.quiet } else { p.ink })
                 }
                 let rm = v.style(ui.Style {
@@ -362,6 +384,20 @@ priv fn pn_addon_row(
                     v.on_click(.Remove(i))
                     label(mut v, "label", "Remove", 12.5, ui.FACE_SEMIBOLD, p.ink)
                 }
+            }
+        }
+        v.row("addon-controls", ui.Box {
+            w: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 52.0 },
+        }) { mut v =>
+            if item.enabled {
+                pn_addon_action(mut v, p, "disable", "Disable", false, .ToggleAddon(i))
+            } else {
+                pn_addon_action(mut v, p, "enable", "Enable", true, .ToggleAddon(i))
+            }
+            pn_addon_action(mut v, p, "up", "Move Up", false, .MoveAddon { index: i, up: true })
+            pn_addon_action(mut v, p, "down", "Move Down", false, .MoveAddon { index: i, up: false })
+            if !configure.is_empty() {
+                pn_addon_action(mut v, p, "configure", "Configure", true, .ConfigureAddon(i))
             }
         }
         if !badges.is_empty() {
