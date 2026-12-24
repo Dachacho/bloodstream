@@ -218,3 +218,212 @@ test "persistence, metacharacters, invalid inputs and reinit" {
         }
     }
 }
+
+test "library_set_finished preserves favorite and metadata and inserts missing rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library-finished")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path.clone(), .{}) } {
+            assert library_init(path)
+            let metadata = "{\"source\":\"local\",\"poster\":\"/p.jpg\"}"
+            library_save(path, "movie-1", "Arrival", metadata, 42u64, 6960u64, false)
+            library_toggle(path, "movie-1", "Arrival", metadata)
+            assert require_record(path, "movie-1").favorite
+
+            assert library_set_finished(path, "movie-1", "Changed", "{}", true)
+            let watched = require_record(path, "movie-1")
+            assert watched.finished
+            assert watched.favorite
+            assert watched.title == "Arrival"
+            assert watched.data == metadata
+            assert watched.position == 42u64
+            assert watched.duration == 6960u64
+            assert library_list(path, "history", "").len() == 1u64
+            assert library_list(path, "continue", "").len() == 0u64
+            assert library_list(path, "favorites", "").len() == 1u64
+
+            assert library_set_finished(path, "movie-1", "Changed", "{}", false)
+            let unwatched = require_record(path, "movie-1")
+            assert !unwatched.finished
+            assert unwatched.favorite
+            assert unwatched.title == "Arrival"
+            assert unwatched.data == metadata
+            assert unwatched.position == 42u64
+            assert unwatched.duration == 6960u64
+            assert library_list(path, "continue", "").len() == 1u64
+
+            assert library_set_finished(path, "episode-1", "Pilot", metadata, true)
+            let episode = require_record(path, "episode-1")
+            assert episode.finished
+            assert !episode.favorite
+            assert episode.title == "Pilot"
+            assert episode.data == metadata
+            assert episode.position == 0u64
+
+            assert !library_set_finished(path, "", "Empty", "{}", true)
+            assert library_get(path, "").is_none()
+        }
+    }
+}
+
+test "backup export and import round-trip settings addons and all library rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library-backup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let db = std.path.join(base, "library.sqlite")
+        let settings_path = std.path.join(base, "settings.json")
+        let addons_path = std.path.join(base, "addons.json")
+        let backup_path = std.path.join(base, "Bloodstream-Backup.json")
+        assert backup_default_path("/Users/example") == "/Users/example/Desktop/Bloodstream-Backup.json"
+        assert backup_default_path("   ") == ""
+
+        let settings_raw = "{\"light\":true,\"autoplay\":true,\"quality\":2,\"reduce_motion\":true,\"safety\":1,\"cache_limit_mb\":512}"
+        let addon_manifest = "{\"id\":\"backup.addon\",\"name\":\"Backup Addon\",\"resources\":[\"catalog\"]}"
+        let addon_rows = Vec.new<BackupAddon>()
+        addon_rows.push(BackupAddon {
+            url: "https://backup.example/manifest.json",
+            manifest: addon_manifest,
+            enabled: false,
+            configurable: true,
+        })
+        std.sys.Fs.write_atomic(settings_path.clone(), std.bytes.of_str(settings_raw))?
+        std.sys.Fs.write_atomic(addons_path.clone(), std.bytes.of_str(std.json.encode(addon_rows)))?
+
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db.clone(), .{}) } {
+            assert library_init(db)
+            let meta_a = "{\"source\":\"a\",\"nested\":{\"year\":2020}}"
+            let meta_b = "{\"source\":\"b\"}"
+            library_save(db, "movie-1", "Arrival", meta_a, 42u64, 100u64, false)
+            library_toggle(db, "movie-1", "Arrival", meta_a)
+            library_save(db, "episode-2", "Pilot", meta_b, 70u64, 100u64, true)
+            library_set_finished(db, "movie-3", "New Watch", "{\"x\":1}", true)
+
+            assert backup_export_apply(backup_path.clone(), settings_path.clone(), addons_path.clone(), db)
+            let text = backup_read_file(backup_path.clone()) ?? ""
+            assert text.contains("\"version\":1")
+            assert text.contains("\"settings\":{")
+            assert text.contains("\"addons\":[")
+            assert text.contains("\"library\":[")
+            let bundle = backup_parse(text)?
+            assert bundle.version == 1u64
+            assert bundle.library.len() == 3u64
+            assert backup_parse("not json") is .Err(BackupError.InvalidJson)
+            assert backup_parse("{\"version\":2,\"settings\":{},\"addons\":[],\"library\":[]}") is .Err(BackupError.UnsupportedVersion)
+            assert backup_parse("{\"version\":1,\"settings\":[],\"addons\":[],\"library\":[]}") is .Err(BackupError.InvalidSchema)
+
+            assert library_remove(db, "movie-1")
+            assert library_remove(db, "episode-2")
+            assert library_remove(db, "movie-3")
+            assert library_list(db, "all", "").is_empty()
+            std.sys.Fs.write_atomic(settings_path.clone(), std.bytes.of_str("{}"))?
+            std.sys.Fs.write_atomic(addons_path.clone(), std.bytes.of_str("[]"))?
+
+            let applied = backup_import_apply(backup_path.clone(), db, settings_path.clone(), addons_path.clone())?
+            assert applied.rows == 3u64
+            assert applied.addons_count == 1u64
+            assert applied.prefs.light && applied.prefs.autoplay
+            assert applied.prefs.quality == 2u64 && applied.prefs.reduce_motion
+            assert applied.prefs.safety == 1u64 && applied.prefs.cache_limit_mb == 512u64
+
+            let restored = require_record(db, "movie-1")
+            assert restored.favorite && !restored.finished
+            assert restored.title == "Arrival"
+            assert restored.data == meta_a
+            assert restored.position == 42u64 && restored.duration == 100u64
+            assert require_record(db, "episode-2").finished
+            assert require_record(db, "movie-3").finished
+            assert !require_record(db, "movie-3").favorite
+
+            let loaded_prefs = std.json.decode<Preferences>(backup_read_file(settings_path.clone()) ?? "{}") ?? Preferences {}
+            assert loaded_prefs.light && loaded_prefs.autoplay && loaded_prefs.reduce_motion
+            assert loaded_prefs.quality == 2u64 && loaded_prefs.safety == 1u64 && loaded_prefs.cache_limit_mb == 512u64
+            let restored_addons = backup_read_file(addons_path.clone()) ?? ""
+            assert restored_addons.contains("https://backup.example/manifest.json")
+            assert restored_addons.contains("\"enabled\":false")
+            assert restored_addons.contains("\"configurable\":true")
+        }
+    }
+}
+
+test "malformed backup leaves existing library settings and addons untouched" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library-backup-malformed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let db = std.path.join(base, "library.sqlite")
+        let settings_path = std.path.join(base, "settings.json")
+        let addons_path = std.path.join(base, "addons.json")
+        let backup_path = std.path.join(base, "backup.json")
+        let settings_raw = "{\"light\":true,\"quality\":2}"
+        let addons_raw = "[]"
+        std.sys.Fs.write_atomic(settings_path.clone(), std.bytes.of_str(settings_raw))?
+        std.sys.Fs.write_atomic(addons_path.clone(), std.bytes.of_str(addons_raw))?
+        let bad_files: Vec<str> = [
+            "{broken",
+            "{\"version\":2,\"settings\":{},\"addons\":[],\"library\":[]}",
+            "{\"version\":1,\"settings\":[],\"addons\":[],\"library\":[]}",
+            "{\"version\":1,\"settings\":{},\"addons\":{},\"library\":[]}",
+            "{\"version\":1,\"settings\":{},\"addons\":[],\"library\":{}}",
+            "{\"version\":1,\"settings\":{},\"addons\":[],\"library\":[{\"key\":\"\",\"title\":\"Bad\"}]}",
+            "{\"version\":1,\"settings\":{},\"addons\":[],\"library\":[{\"key\":\"good\",\"position\":\"bad\"}]}",
+        ]
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db.clone(), .{}) } {
+            assert library_init(db)
+            let metadata = "{\"source\":\"old\"}"
+            library_save(db, "movie-1", "Existing", metadata, 31u64, 100u64, false)
+            library_toggle(db, "movie-1", "Existing", metadata)
+            let backup_file = backup_path.clone()
+            let settings_file = settings_path.clone()
+            let addons_file = addons_path.clone()
+            for bad in bad_files {
+                std.sys.Fs.write_atomic(backup_file, std.bytes.of_str(bad))?
+                let result = backup_import_apply(backup_file, db, settings_file, addons_file)
+                assert result is .Err(_)
+                let existing = require_record(db, "movie-1")
+                assert existing.title == "Existing"
+                assert existing.data == metadata
+                assert existing.position == 31u64
+                assert existing.favorite
+                assert !existing.finished
+                assert library_list(db, "all", "").len() == 1u64
+                assert (backup_read_file(settings_file) ?? "") == settings_raw
+                assert (backup_read_file(addons_file) ?? "") == addons_raw
+            }
+        }
+    }
+}
+
+test "backup import rolls back library transaction and leaves files untouched on failure" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library-backup-rollback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let db = std.path.join(base, "library.sqlite")
+        let settings_path = std.path.join(base, "settings.json")
+        let addons_path = std.path.join(base, "addons.json")
+        let backup_path = std.path.join(base, "backup.json")
+        let settings_raw = "{\"light\":false}"
+        std.sys.Fs.write_atomic(settings_path.clone(), std.bytes.of_str(settings_raw))?
+        std.sys.Fs.write_atomic(addons_path.clone(), std.bytes.of_str("[]"))?
+        let rows = Vec.new<BackupRow>()
+        rows.push(BackupRow { key: "fresh", title: "Fresh", data: "{}", position: 1u64, duration: 2u64, favorite: false, finished: false, played_order: 1u64 })
+        rows.push(BackupRow { key: "boom", title: "Boom", data: "{}", position: 1u64, duration: 2u64, favorite: false, finished: false, played_order: 2u64 })
+        let backup_text = backup_export_text("{\"light\":true}", "[]", rows)
+        std.sys.Fs.write_atomic(backup_path.clone(), std.bytes.of_str(backup_text))?
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(db.clone(), .{}) } {
+            assert library_init(db)
+            library_save(db, "existing", "Existing", "{}", 5u64, 10u64, false)
+            sql.exec_script("CREATE TRIGGER block_boom BEFORE INSERT ON items WHEN NEW.key = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END;")?
+            let result = backup_import_apply(backup_path.clone(), db, settings_path.clone(), addons_path.clone())
+            assert result is .Err(BackupError.Database)
+            assert library_get(db, "fresh").is_none()
+            assert library_get(db, "boom").is_none()
+            assert require_record(db, "existing").title == "Existing"
+            assert library_list(db, "all", "").len() == 1u64
+            assert (backup_read_file(settings_path.clone()) ?? "") == settings_raw
+            assert (backup_read_file(addons_path.clone()) ?? "") == "[]"
+        }
+    }
+}

@@ -1,0 +1,159 @@
+namespace app
+
+test "unified search filters group movies before series in All, Movies and Series" {
+    let items: Vec<Item> = [
+        Item { key: "s1", title: "Show One", r#type: "series", id: "tt1" },
+        Item { key: "m1", title: "Film One", r#type: "movie", id: "tt2" },
+        Item { key: "s2", title: "Show Two", r#type: "series", id: "tt3" },
+        Item { key: "m2", title: "Film Two", r#type: "movie", id: "tt4" },
+    ]
+    let all = filter_search_items(items.clone(), "")
+    assert all.len() == 4u64
+    assert all[0].key == "m1" && all[1].key == "m2"
+    assert all[2].key == "s1" && all[3].key == "s2"
+    let movies = filter_search_items(items.clone(), "movies")
+    assert movies.len() == 2u64 && movies[0].key == "m1" && movies[1].key == "m2"
+    let series = filter_search_items(items.clone(), "series")
+    assert series.len() == 2u64 && series[0].key == "s1" && series[1].key == "s2"
+    assert search_kind_value("") == "" && search_kind_value("All") == ""
+    assert search_kind_value("Movies") == "movie" && search_kind_value("series") == "series"
+    assert search_kind_label("") == "All" && search_kind_label("movie") == "Movies" && search_kind_label("series") == "Series"
+
+    let s = State {}
+    s.page.route = "search"
+    s.page.search_all = items.clone()
+    s.page.items = items.clone()
+    s.page.offset = 36u64
+    s.page.feature = 2u64
+    assert apply_search_filter(mut s, "series")
+    assert s.page.search_type == "series"
+    assert s.page.offset == 0u64 && s.page.feature == 0u64
+    assert s.page.items.len() == 2u64 && s.page.items[0].r#type == "series"
+    assert !apply_search_filter(mut s, "series")
+    assert apply_search_filter(mut s, "all")
+    assert s.page.search_type == "" && s.page.items.len() == 4u64
+    assert s.page.items[0].key == "m1"
+}
+
+test "catalog genre helpers dedupe genres and degrade when metadata is missing" {
+    let info_a = CatalogInfo {
+        addon_id: "a.addon",
+        addon_name: "Addon A",
+        addon_url: "https://a.example/manifest.json",
+        r#type: "movie",
+        id: "top",
+        name: "Top A",
+        genres: ["Drama", "Action"],
+        required_extras: ["year"],
+    }
+    let info_b = CatalogInfo {
+        addon_id: "b.addon",
+        addon_name: "Addon B",
+        addon_url: "https://b.example/manifest.json",
+        r#type: "movie",
+        id: "top",
+        name: "Top B",
+        genres: ["Drama", "Sci-Fi"],
+        extras: [CatalogExtra { name: "genre", is_required: false, options: ["Thriller", "drama", " "] }],
+        extra_supported: ["genre"],
+    }
+    let info_s = CatalogInfo {
+        addon_id: "b.addon",
+        addon_name: "Addon B",
+        addon_url: "https://b.example/manifest.json",
+        r#type: "series",
+        id: "shows",
+        name: "Shows",
+        genres: ["Comedy"],
+    }
+    let infos: Vec<CatalogInfo> = [info_a, info_b, info_s]
+    let primary = primary_catalog_info(infos.clone(), "movie") ?? CatalogInfo {}
+    assert primary.addon_id == "b.addon" && primary.id == "top"
+    assert catalog_genres(infos.clone(), "movie", "", "").len() == 3u64
+    let movie_genres = catalog_genres(infos.clone(), "movie", "", "")
+    assert movie_genres[0] == "Drama" && movie_genres[1] == "Sci-Fi" && movie_genres[2] == "Thriller"
+    let a_genres = catalog_genres(infos.clone(), "movie", "Addon A", "top")
+    assert a_genres.len() == 2u64 && a_genres[0] == "Drama" && a_genres[1] == "Action"
+    assert catalog_genres(infos.clone(), "series", "Addon B", "shows").len() == 1u64
+    assert catalog_genres(infos.clone(), "movie", "", "missing").is_empty()
+    assert catalog_genres([], "movie", "", "").is_empty()
+    assert primary_catalog_info([], "series") is .None
+
+    let page = Page { route: "movie" }
+    assert page_catalog_genres(infos.clone(), page).len() == 3u64
+    let shelf = Page {
+        route: "shelf",
+        shelf_type: "series",
+        shelf_addon: "Addon B",
+        shelf_catalog_id: "shows",
+    }
+    let shelf_genres = page_catalog_genres(infos.clone(), shelf)
+    assert shelf_genres.len() == 1u64 && shelf_genres[0] == "Comedy"
+
+    let req = browse_request(" b.addon ", " top ", " Dune ", " Sci-Fi ", 12u64)
+    assert req.addon == "b.addon" && req.catalog == "top"
+    assert req.search == "Dune" && req.genre == "Sci-Fi" && req.skip == 12u64
+    let req_decoded = std.json.decode<BrowseRequest>(browse_request_json("b.addon", "top", "Dune", "Sci-Fi", 12u64)) ?? BrowseRequest {}
+    assert req_decoded.genre == "Sci-Fi" && req_decoded.search == "Dune"
+
+    let films: Vec<Item> = [
+        Item { key: "f1", genres: ["Sci-Fi", "Drama"] },
+        Item { key: "f2", genres: ["Comedy"] },
+        Item { key: "f3", genres: ["sci-fi"] },
+        Item { key: "f4", genres: [] },
+    ]
+    assert local_filter_genre(films.clone(), "").len() == 4u64
+    let no_match = local_filter_genre(films.clone(), "scifi")
+    assert no_match.len() == 0u64
+    let sci = local_filter_genre(films.clone(), " SCI-FI ")
+    assert sci.len() == 2u64 && sci[0].key == "f1" && sci[1].key == "f3"
+
+    let s = State {}
+    s.page.route = "movie"
+    s.page.offset = 36u64
+    s.page.feature = 3u64
+    s.page.personalized = true
+    assert apply_genre_choice(mut s, " Drama ")
+    assert s.page.genre == "Drama"
+    assert s.page.offset == 0u64 && s.page.feature == 0u64 && !s.page.personalized
+    assert !apply_genre_choice(mut s, "Drama")
+    assert apply_genre_choice(mut s, "")
+    assert s.page.genre == ""
+}
+
+test "watched controller helpers toggle items and mark seasons" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("discovery-watched")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path.clone(), .{}) } {
+            assert library_init(path)
+            let movie = Item { key: "movie-1", title: "Arrival", r#type: "movie" }
+            library_save(path, movie.key.clone(), movie.title.clone(), std.json.encode(movie), 30u64, 100u64, false)
+            library_toggle(path, movie.key.clone(), movie.title.clone(), std.json.encode(movie))
+            assert toggle_item_finished(path, movie.clone()) is .Some(true)
+            let rec = library_get(path, "movie-1") ?? Record { key: "", title: "", data: "", position: 0u64, duration: 0u64, favorite: false, finished: false }
+            assert rec.finished && rec.favorite && rec.position == 30u64
+            assert toggle_item_finished(path, movie.clone()) is .Some(false)
+            assert library_get(path, "movie-1") is .Some(rec) && !rec.finished && rec.favorite
+            assert toggle_item_finished(path, Item { key: "" }) is .None
+
+            let episodes: Vec<Item> = [
+                Item { key: "ep-1", title: "Pilot", r#type: "series", id: "tt1:1:1" },
+                Item { key: "ep-2", title: "Second", r#type: "series", id: "tt1:1:2" },
+            ]
+            assert mark_items_finished(path, episodes, true) == 2u64
+            let one = library_get(path, "ep-1") ?? rec
+            assert one.finished && !one.favorite
+            assert library_get(path, "ep-2") is .Some(two) && two.finished
+            assert mark_items_finished(path, [], true) == 0u64
+
+            let keys = watched_keys_from_records(library_list(path, "all", ""))
+            assert keys.contains("ep-1") && keys.contains("ep-2") && !keys.contains("movie-1")
+            let updated = updated_watched_keys(keys.clone(), "movie-1", true)
+            assert updated.contains("movie-1") && updated.contains("ep-1")
+            let cleared = updated_watched_keys(updated, "movie-1", false)
+            assert !cleared.contains("movie-1") && cleared.contains("ep-1")
+        }
+    }
+}

@@ -1,6 +1,6 @@
 namespace app
 
-pub bundle Services = { std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host, sql.Db }
+pub bundle Services = { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host, sql.Db }
 
 pub linear struct Runtime {
     pub bin: str
@@ -15,6 +15,7 @@ pub linear struct Runtime {
     pub session: Session = Session {}
     pub auto_next: bool = false
     pub headless: bool = false
+    pub fetch_action: str = ""
 }
 
 pub fn shutdown(move rt: Runtime) needs { std.sys.Process } {
@@ -138,8 +139,9 @@ priv fn show(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services 
     prepare_stage(mut s, mut rt, mut sh)
     let args: Vec<str> = ["${rt.cache}/Posters"]
     let any = false
-    if s.page.items.is_empty() { return }
     let library = library_list(rt.db, "all", "")
+    s.page.watched_keys = watched_keys_from_records(library.clone())
+    if s.page.items.is_empty() { return }
     for i in s.page.offset..std.num.min(s.page.items.len(), s.page.offset + BATCH) {
         let item = s.page.items[i]
         let rec = library.find { row => row.key == item.key }
@@ -157,7 +159,32 @@ priv fn request(mut s: State, mut rt: Runtime, action: str, a: str, b: str) need
     stop_child(mut rt.fetch)
     s.loading = true
     rt.response = ""
+    rt.fetch_action = action.clone()
     launch(mut rt.fetch, "${rt.bin}/bloodstream-addons", [rt.root.clone(), action.clone(), a.clone(), b.clone()])
+}
+
+priv fn request_browse(
+    mut s: State,
+    mut rt: Runtime,
+    typ: str,
+    info: Option<CatalogInfo>,
+) needs { Services } {
+    let addon_id = match info {
+        .Some(i) => i.addon_id.clone(),
+        .None => "",
+    }
+    let catalog_id = match info {
+        .Some(i) => i.id.clone(),
+        .None => "",
+    }
+    let req = browse_request_json(
+        addon_id,
+        catalog_id,
+        s.page.query.trim().clone(),
+        s.page.genre.trim().clone(),
+        0u64,
+    )
+    request(mut s, mut rt, "browse", typ.clone(), req)
 }
 
 priv fn reload(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
@@ -175,7 +202,54 @@ priv fn reload(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Service
             if (try std.json.decode<Item>(rec.data)) is .Ok(item) { s.page.items.push(item.clone()) }
         }
     } else if r == "home" { request(mut s, mut rt, HOME_ACTION, "", "") }
-    else if catalog(r) { request(mut s, mut rt, "catalog", r, query) }
+    else if catalog(r) {
+        if !s.catalogs_loaded {
+            request(mut s, mut rt, "catalogs", "", "")
+        } else {
+            let info = primary_catalog_info(s.catalog_infos.clone(), r)
+            request_browse(mut s, mut rt, r, info)
+        }
+    }
+    else if r == "shelf" {
+        let genre = s.page.genre.trim().clone()
+        if !s.catalogs_loaded {
+            request(mut s, mut rt, "catalogs", "", "")
+        } else if genre.len() > 0 {
+            let target = catalog_info_for(
+                s.catalog_infos.clone(),
+                s.page.shelf_type.clone(),
+                s.page.shelf_addon.clone(),
+                s.page.shelf_catalog_id.clone(),
+            )
+            match target {
+                .Some(info) => {
+                    let typ = if s.page.shelf_type.trim().len() > 0 {
+                        s.page.shelf_type.trim().clone()
+                    } else {
+                        info.r#type.clone()
+                    }
+                    request_browse(mut s, mut rt, typ, .Some(info))
+                },
+                .None => {
+                    s.page.items = local_filter_genre(s.page.shelf_items.clone(), genre)
+                    s.loading = false
+                },
+            }
+        } else {
+            s.page.items = s.page.shelf_items.clone()
+            s.loading = false
+        }
+    }
+    else if r == "search" {
+        if query.trim().len() == 0 {
+            s.page.search_all.clear()
+            s.page.items.clear()
+            s.loading = false
+        } else {
+            s.page.search_all.clear()
+            request(mut s, mut rt, "search", query.trim().clone(), "")
+        }
+    }
     else if r == "addons" { request(mut s, mut rt, "installed", "", "") }
     else if r == "calendar" {
         let shows: Vec<Item> = []
@@ -197,7 +271,6 @@ priv fn reload(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Service
     if r == "settings" { refresh_cache_budget(mut s, rt) }
     show(mut s, mut rt, mut sh)
 }
-
 priv fn start(mut s: State, mut rt: Runtime, item: Item, move queue: Vec<Item>) needs { Services } {
     stop_child(mut rt.player)
     let pos: u64 = 0
@@ -306,10 +379,12 @@ priv fn see_all_shelf(mut s: State, mut rt: Runtime, mut sh: ui.Window, shelf_i:
             items: shelf.items.clone(),
             shelf_title: shelf.title.clone(),
             shelf_addon: shelf.addon.clone(),
+            shelf_type: shelf.r#type.clone(),
+            shelf_catalog_id: shelf.catalog_id.clone(),
+            shelf_items: shelf.items.clone(),
         })
         s.back.push(move old)
-        s.loading = false
-        show(mut s, mut rt, mut sh)
+        reload(mut s, mut rt, mut sh)
     }
 }
 
@@ -343,12 +418,86 @@ priv fn submit(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Service
     } else if s.page.route == "addons" {
         if arg.is_empty() { s.error = "Enter a manifest URL."; return }
         s.field = ""
+        s.catalogs_loaded = false
         request(mut s, mut rt, "install", arg, "")
-    } else if catalog(s.page.route) || is_library(s.page.route) {
+    } else if s.page.route == "home" {
+        if arg.is_empty() { return }
+        let query = arg.clone()
+        let old = std.mem.replace(mut s.page, Page { route: "search", query })
+        s.back.push(move old)
+        reload(mut s, mut rt, mut sh)
+    } else if s.page.route == "search" || catalog(s.page.route) || is_library(s.page.route) {
         s.page.query = move arg
         s.page.offset = 0
+        s.page.feature = 0
+        if s.page.route == "search" { s.page.search_all.clear() }
         reload(mut s, mut rt, mut sh)
     }
+}
+
+pub fn watched_keys_from_records(records: Vec<Record>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for rec in records {
+        if rec.finished { out.push(rec.key.clone()) }
+    }
+    out
+}
+
+pub fn updated_watched_keys(keys: Vec<str>, key: str, watched: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    for existing in keys {
+        if existing == key {
+            if watched { out.push(existing.clone()) }
+        } else if !out.contains(existing.clone()) {
+            out.push(existing.clone())
+        }
+    }
+    if watched && !out.contains(key.clone()) { out.push(key.clone()) }
+    out
+}
+
+pub fn apply_search_filter(mut s: State, kind: str) -> bool {
+    let next = search_kind_value(kind)
+    if s.page.search_type == next { return false }
+    s.page.search_type = next.clone()
+    s.page.offset = 0
+    s.page.feature = 0
+    s.page.items = filter_search_items(s.page.search_all.clone(), next)
+    true
+}
+
+pub fn apply_genre_choice(mut s: State, chosen: str) -> bool {
+    let next = chosen.trim().clone()
+    if s.page.genre.trim() == next { return false }
+    s.page.genre = next
+    s.page.offset = 0
+    s.page.feature = 0
+    s.page.personalized = false
+    true
+}
+
+pub fn toggle_item_finished(db_path: str, item: Item) -> Option<bool> needs { sql.Db } {
+    if item.key.trim().len() == 0 { return .None }
+    let current = match library_get(db_path, item.key) {
+        .Some(rec) => rec.finished,
+        .None => false,
+    }
+    let next = !current
+    if !library_set_finished(db_path, item.key, item.title, std.json.encode(item), next) {
+        return .None
+    }
+    .Some(next)
+}
+
+pub fn mark_items_finished(db_path: str, items: Vec<Item>, finished: bool) -> u64 needs { sql.Db } {
+    let count = 0u64
+    for item in items {
+        if item.key.trim().len() == 0 { continue }
+        if library_set_finished(db_path, item.key, item.title, std.json.encode(item), finished) {
+            count += 1
+        }
+    }
+    count
 }
 
 pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) needs { Services } {
@@ -399,8 +548,26 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
             rt.auto_next = false
             if is_library(s.page.route) { reload(mut s, mut rt, mut sh) }
         }
-        .Clear => { s.field = ""; submit(mut s, mut rt, mut sh) }
-        .Refresh => reload(mut s, mut rt, mut sh)
+        .Clear => {
+            if s.page.route == "search" {
+                s.field = ""
+                s.page.query = ""
+                s.page.search_type = ""
+                s.page.search_all.clear()
+                s.page.items.clear()
+                s.page.offset = 0
+                s.page.feature = 0
+                s.loading = false
+                stop_child(mut rt.fetch)
+                show(mut s, mut rt, mut sh)
+            } else if s.page.route == "home" {
+                s.field = ""
+            } else { s.field = ""; submit(mut s, mut rt, mut sh) }
+        }
+        .Refresh => {
+            if catalog(s.page.route) || s.page.route == "shelf" { s.catalogs_loaded = false }
+            reload(mut s, mut rt, mut sh)
+        }
         .Select(k) => select_item(mut s, mut rt, mut sh, i+k)
         .Save(k) => {
             if k >= s.cards.len() { return }
@@ -416,6 +583,7 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
             if k >= s.cards.len() { return }
             if s.page.route == "addons" {
                 let url = s.page.items[i+k].url.clone()
+                s.catalogs_loaded = false
                 request(mut s, mut rt, "remove", url, "")
             } else if is_library(s.page.route) {
                 if !library_remove(rt.db, s.page.items[i+k].key) { s.error = "Could not remove the title."; return }
@@ -428,6 +596,7 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
             if idx >= s.page.items.len() { return }
             let url = s.page.items[idx].url.clone()
             if url.is_empty() { s.error = "This add-on has no manifest URL."; return }
+            s.catalogs_loaded = false
             request(mut s, mut rt, "toggle", url, "")
         }
         .MoveAddon { index: k, up } => {
@@ -436,6 +605,7 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
             if idx >= s.page.items.len() { return }
             let url = s.page.items[idx].url.clone()
             if url.is_empty() { s.error = "This add-on has no manifest URL."; return }
+            s.catalogs_loaded = false
             request(mut s, mut rt, "move", url, if up { "up" } else { "down" })
         }
         .ConfigureAddon(k) => {
@@ -504,5 +674,114 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
         .ShelfItem { shelf, item } => open_home_item(mut s, mut rt, mut sh, shelf, item)
         .ShelfStep { shelf, next, cols } => step_shelf(mut s, mut rt, shelf, next, cols)
         .SeeAll(shelf) => see_all_shelf(mut s, mut rt, mut sh, shelf)
+        .SearchFilter(kind) => {
+            if s.page.route != "search" || s.loading { return }
+            if apply_search_filter(mut s, kind) { show(mut s, mut rt, mut sh) }
+        }
+        .Genre(chosen) => {
+            if !(catalog(s.page.route) || s.page.route == "shelf") || s.loading { return }
+            if apply_genre_choice(mut s, chosen) { reload(mut s, mut rt, mut sh) }
+        }
+        .ToggleWatched => {
+            if s.page.route != "streams" || s.loading { return }
+            let item = s.page.selected.clone()
+            if item.key.trim().len() == 0 { s.error = "This title cannot be updated."; return }
+            match toggle_item_finished(rt.db, item.clone()) {
+                .Some(finished) => {
+                    s.page.watched_keys = updated_watched_keys(s.page.watched_keys.clone(), item.key.clone(), finished)
+                    s.status = if finished {
+                        "Marked ${short(item.title, 40)} as watched."
+                    } else {
+                        "Marked ${short(item.title, 40)} as unwatched."
+                    }
+                },
+                .None => s.error = "Could not update watched state.",
+            }
+        }
+        .MarkSeasonWatched => {
+            if s.page.route != "episodes" || s.loading || s.page.items.is_empty() { return }
+            let visible: Vec<Item> = []
+            let end = std.num.min(s.page.items.len(), s.page.offset + s.cards.len())
+            for j in s.page.offset..end { visible.push(s.page.items[j].clone()) }
+            let targets = if visible.is_empty() { s.page.items.clone() } else { visible }
+            let count = mark_items_finished(rt.db, targets.clone(), true)
+            if count == 0u64 {
+                s.error = "Could not mark this season as watched."
+                return
+            }
+            let keys = s.page.watched_keys.clone()
+            let next_keys = keys
+            for item in targets {
+                let updated = updated_watched_keys(next_keys.clone(), item.key.clone(), true)
+                next_keys = updated
+            }
+            s.page.watched_keys = next_keys
+            s.status = "Marked ${count} episodes as watched."
+        }
+        .ExportBackup => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            let path = backup_default_path(home)
+            if path.len() == 0 { s.error = "Could not locate your Desktop folder."; return }
+            let ok = backup_export_apply(
+                path,
+                "${rt.root}/settings.json",
+                "${rt.root}/addons.json",
+                rt.db,
+            )
+            if ok {
+                s.backup_status = "Backup exported to Desktop/${BACKUP_FILENAME}."
+            } else {
+                s.backup_status = ""
+                s.error = "Could not export backup. Check folder permissions."
+            }
+        }
+        .ImportBackup => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            let default_path = backup_default_path(home)
+            let dialog_opts = ui.desktop.OpenFileOptions {
+                title: .Some("Import backup"),
+                prompt: .Some("Import"),
+                directory: if home.len() > 0 { .Some(std.path.join(home, "Desktop")) } else { .None },
+                allowed_extensions: ["json"],
+                can_choose_files: true,
+                allows_multiple: false,
+            }
+            let picked_ok: Option<Option<Vec<str>>> = try {
+                .Some(ui.desktop.open_files(dialog_opts)?)
+            } catch {
+                ui.desktop.Error.Unsupported => .None,
+                ui.desktop.Error.InvalidUrl { .. } => .None,
+                ui.desktop.Error.InvalidInput { .. } => .None,
+                ui.desktop.Error.Failed { .. } => .None,
+            }
+            let path = match picked_ok {
+                .Some(.Some(paths)) => if !paths.is_empty() { paths[0].clone() } else { default_path.clone() },
+                .Some(.None) => {
+                    s.backup_status = "Import cancelled."
+                    return
+                },
+                .None => default_path.clone(),
+            }
+            if path.len() == 0 { s.error = "Could not locate a backup file."; return }
+            match backup_import_apply(
+                path,
+                rt.db,
+                "${rt.root}/settings.json",
+                "${rt.root}/addons.json",
+            ) {
+                .Ok(applied) => {
+                    s.prefs = applied.prefs
+                    s.reduced = s.prefs.reduce_motion
+                    s.catalogs_loaded = false
+                    s.backup_status = "Imported ${applied.rows} library items and ${applied.addons_count} add-ons."
+                    let _ = sh.set_theme(if s.prefs.light { .Light } else { .Dark })
+                    refresh_cache_budget(mut s, rt)
+                },
+                .Err(e) => {
+                    s.backup_status = ""
+                    s.error = backup_error_message(e)
+                },
+            }
+        }
     }
 }

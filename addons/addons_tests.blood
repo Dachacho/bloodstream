@@ -756,3 +756,75 @@ test "missing behaviorHints and legacy items default headers empty" {
     assert defaults.contains("\"headers\":[]")
     assert defaults.contains("\"not_web_ready\":false")
 }
+
+test "unified search plans Cinemeta and enabled search catalogs with encoded query URLs" {
+    let enabled_manifest = parse_manifest("{\"id\":\"search.addon\",\"name\":\"Search Addon\",\"resources\":[\"catalog\"],\"types\":[\"movie\",\"series\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\",\"extra\":[{\"name\":\"search\"}]},{\"type\":\"series\",\"id\":\"shows\",\"extraSupported\":[\"search\",\"skip\"]},{\"type\":\"series\",\"id\":\"browse-only\",\"extra\":[]}]}") ?? default_cinemeta().manifest
+    let disabled_manifest = parse_manifest("{\"id\":\"off.addon\",\"name\":\"Off\",\"resources\":[\"catalog\"],\"types\":[\"movie\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\",\"extra\":[{\"name\":\"search\"}]}]}") ?? default_cinemeta().manifest
+    let addons = Vec.new<Addon>()
+    addons.push(Addon { url: "https://search.example/manifest.json", manifest: enabled_manifest })
+    addons.push(Addon { url: "https://off.example/manifest.json", manifest: disabled_manifest, enabled: false })
+
+    let targets = search_targets(addons.clone(), "Ação & Drama", "")
+    assert targets.len() == 4u64
+    assert targets[0].addon.manifest.id == "com.linvo.cinemeta" && targets[0].typ == "movie"
+    assert targets[0].endpoint == "https://v3-cinemeta.strem.io/catalog/movie/top/search=A%C3%A7%C3%A3o%20%26%20Drama.json"
+    assert targets[1].addon.manifest.id == "com.linvo.cinemeta" && targets[1].typ == "series"
+    assert targets[2].addon.manifest.id == "search.addon" && targets[2].typ == "movie"
+    assert targets[2].endpoint == "https://search.example/catalog/movie/top/search=A%C3%A7%C3%A3o%20%26%20Drama.json"
+    assert targets[3].addon.manifest.id == "search.addon" && targets[3].typ == "series"
+    assert targets[3].catalog.id == "shows"
+    assert !targets[3].endpoint.contains("browse-only")
+
+    let series_only = search_targets(addons.clone(), "Dune", "series")
+    assert series_only.len() == 2u64
+    assert series_only[0].typ == "series" && series_only[1].typ == "series"
+    assert series_only[1].endpoint == "https://search.example/catalog/series/shows/search=Dune.json"
+
+    assert search_targets(addons.clone(), "   ", "").is_empty()
+    assert search_targets(addons.clone(), "Dune", "tv").is_empty()
+    assert search_filter_value("") is .Some(v) && v == ""
+    assert search_filter_value(" Movies ") is .Some(v) && v == "movie"
+    assert search_filter_value("tv") is .None
+    assert search_extra_for_query("My Query") == "search=My%20Query"
+}
+
+test "unified search deduplicates by type and id and groups movies before series" {
+    let rows: Vec<Item> = [
+        Item { key: "a", title: "Film first", r#type: "series", id: "tt2" },
+        Item { key: "b", title: "Film one", r#type: "movie", id: "tt1" },
+        Item { key: "c", title: "Film one duplicate", r#type: "movie", id: "tt1" },
+        Item { key: "d", title: "Series one", r#type: "series", id: "tt1" },
+        Item { key: "e", title: "Film two", r#type: "movie", id: "tt2" },
+        Item { key: "f", title: "Series two duplicate", r#type: "series", id: "tt2" },
+        Item { key: "g", title: "Missing id", r#type: "movie", id: "" },
+    ]
+    let merged = merge_search_results(rows)
+    assert merged.len() == 4u64
+    assert merged[0].title == "Film one" && merged[0].r#type == "movie"
+    assert merged[1].title == "Film two" && merged[1].r#type == "movie"
+    assert merged[2].title == "Film first" && merged[2].r#type == "series"
+    assert merged[3].title == "Series one" && merged[3].r#type == "series"
+    assert search_identity(Item { r#type: "movie", id: "tt1" }) == "movie\ntt1"
+}
+
+test "unified search validates input and skips disabled addons offline" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs_addons_search_tests")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let manifest = parse_manifest("{\"id\":\"off.search\",\"name\":\"Off Search\",\"resources\":[\"catalog\"],\"types\":[\"movie\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\",\"extra\":[{\"name\":\"search\"}]}]}") ?? default_cinemeta().manifest
+        let addons = Vec.new<Addon>()
+        addons.push(Addon { url: "https://off-search.example/manifest.json", manifest, enabled: false })
+        save_addons(dir, addons)?
+        let rows = search_targets(load_addons(dir), "Dune", "")
+        assert rows.len() == 2u64
+        assert rows[0].addon.manifest.id == "com.linvo.cinemeta"
+        assert rows[1].addon.manifest.id == "com.linvo.cinemeta"
+        let empty = execute(dir, "search", "   ", "")
+        assert empty is .Err(AddonError.InvalidInput)
+        let bad_type = execute(dir, "search", "Dune", "tv")
+        assert bad_type is .Err(AddonError.InvalidInput)
+        let bad_json = execute_json(dir, "search", "", "")
+        assert bad_json is .Err(AddonError.InvalidInput)
+    }
+}

@@ -110,6 +110,7 @@ priv fn pn_loading(mut v: ui.View<Msg>, p: Palette, s: State, route: str) {
         "subtitles" => "Finding subtitles"
         "calendar" => "Checking release dates"
         "addons" => "Loading add-ons"
+        "search" => "Searching movies & series"
         "movie" => "Loading movies"
         "series" => "Loading series"
         "history" | "favorites" | "continue" => "Loading your library"
@@ -173,8 +174,10 @@ priv fn pn_streams(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
     let row = pn_row_style(mut v, p, s)
     let rank_note = "Ranked by quality · ${safety_label(s.prefs.safety)} safety"
     v.col("panel-streams", ui.Box { gap: 11.0 }) { mut v =>
+        let watched = s.page.watched_keys.contains(s.page.selected.key.clone())
         v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
             button(mut v, p, "best", "Play first match", true, .Select(0))
+            button(mut v, p, "watched", if watched { "Mark Unwatched" } else { "Mark Watched" }, false, .ToggleWatched)
             subtitle_buttons(mut v, p, s)
             v.spacer("fill", .Fill, .Hug)
             label(mut v, "count", pn_count(s.page.items.len(), "source", "sources"), 12.0, ui.FACE_MEDIUM, p.quiet)
@@ -193,6 +196,10 @@ priv fn pn_episodes(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
     if s.page.items.is_empty() { empty_panel(mut v, p, s, available); return }
     let row = pn_row_style(mut v, p, s)
     v.col("panel-episodes", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("episode-actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            button(mut v, p, "season-watched", "Mark Season Watched", true, .MarkSeasonWatched)
+            label(mut v, "hint", "Marks the episodes visible in this list as watched.", 12.0, ui.FACE_MEDIUM, p.quiet)
+        }
         pn_list_head(mut v, p, "head", "EPISODES", pn_count(s.page.items.len(), "episode", "episodes"))
         pn_rule(mut v, p, "rule")
         for i in 0..s.cards.len() {
@@ -208,6 +215,9 @@ priv fn pn_episodes(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                         let desc_st = v.style(ui.Style { font: face(12.5, ui.FACE_REGULAR), color: .Some(p.quiet) })
                         v.text_box("desc", short(item.description, 230), .Fill, .Hug, desc_st)
                     }
+                }
+                if s.page.watched_keys.contains(item.key.clone()) {
+                    pn_tag(mut v, p, "watched", "Watched", true)
                 }
                 if !item.year.is_empty() {
                     label(mut v, "year", short(item.year, 14), 12.0, ui.FACE_MEDIUM, p.quiet)
@@ -275,6 +285,96 @@ priv fn pn_calendar(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                     }
                 }
                 pn_symbol(mut v, "go", "chevron.right", 10.5, p.quiet)
+            }
+        }
+    }
+}
+
+priv fn pn_filter_pill(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    text: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        radius: 14.0,
+        bg: .Some(if active { p.accent } else { p.panel }),
+        hover_bg: .Some(if active { p.accent } else { p.hover }),
+        pressed_opacity: .Some(0.72),
+        border_w: 1.0,
+        border: .Some(if active { p.accent } else { p.line }),
+        animate: true,
+    })
+    v.row(key, ui.Box {
+        w: .Hug, h: .Fixed(30.0), style: st, align: .Center, pad: ui.Insets.xy(13.0, 0.0),
+    }) { mut v =>
+        v.on_click(move msg)
+        label(mut v, "label", text, 12.5, ui.FACE_SEMIBOLD,
+            if active { rgb(255, 255, 255) } else { p.ink })
+    }
+}
+
+priv fn pn_search(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
+    if s.loading { pn_loading(mut v, p, s, "search"); return }
+    let width: f32 = std.num.min(available, 900.0)
+    let row = pn_row_style(mut v, p, s)
+    v.col("panel-search", ui.Box { w: .Fixed(width), gap: 12.0 }) { mut v =>
+        v.row("filters", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 2.0 } }) { mut v =>
+            label(mut v, "label", "SHOW", 10.5, ui.FACE_BOLD, p.quiet)
+            pn_filter_pill(mut v, p, "all", search_kind_label(""), s.page.search_type.is_empty(), .SearchFilter(""))
+            pn_filter_pill(mut v, p, "movies", search_kind_label("movie"), s.page.search_type == "movie", .SearchFilter("movie"))
+            pn_filter_pill(mut v, p, "series", search_kind_label("series"), s.page.search_type == "series", .SearchFilter("series"))
+        }
+        if s.page.items.is_empty() {
+            empty_panel(mut v, p, s, width)
+        } else {
+            let movie_total = 0u64
+            let series_total = 0u64
+            for item in s.page.items {
+                if item.r#type == "series" { series_total += 1 } else { movie_total += 1 }
+            }
+            let last_type = ""
+            for i in 0..s.cards.len() {
+                let item = s.page.items[s.page.offset + i]
+                let typ = if item.r#type == "series" { "series" } else { "movie" }
+                if typ != last_type {
+                    let head_label = if typ == "series" { "SERIES" } else { "MOVIES" }
+                    let head_count = if typ == "series" {
+                        pn_count(series_total, "series", "series")
+                    } else {
+                        pn_count(movie_total, "movie", "movies")
+                    }
+                    pn_list_head(mut v, p, "head-${i}", head_label, head_count)
+                    pn_rule(mut v, p, "head-rule-${i}")
+                    last_type = typ.clone()
+                } else if i > 0u64 {
+                    pn_rule(mut v, p, "sep-${i}")
+                }
+                let watched = s.page.watched_keys.contains(item.key.clone())
+                v.row_ix(i, ui.Box {
+                    style: row, align: .Center, gap: 13.0, pad: ui.Insets.xy(14.0, 12.0),
+                }) { mut v =>
+                    v.on_click(.Select(i))
+                    pn_symbol(mut v, "icon", if typ == "series" { "tv" } else { "film" }, 16.0, p.accent)
+                    v.col("copy", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        let title_st = v.style(ui.Style { font: face(15.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+                        v.text_box("title", short(item.title, 110), .Fill, .Hug, title_st)
+                        if !item.description.is_empty() {
+                            let desc_st = v.style(ui.Style { font: face(12.5, ui.FACE_REGULAR), color: .Some(p.quiet) })
+                            v.text_box("desc", short(item.description, 190), .Fill, .Hug, desc_st)
+                        }
+                    }
+                    v.row("tags", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        pn_tag(mut v, p, "kind", if typ == "series" { "Series" } else { "Movie" }, false)
+                        if watched { pn_tag(mut v, p, "watched", "Watched", true) }
+                        if !item.year.is_empty() {
+                            label(mut v, "year", short(item.year, 12), 11.5, ui.FACE_MEDIUM, p.quiet)
+                        }
+                    }
+                    pn_symbol(mut v, "go", "chevron.right", 10.5, p.quiet)
+                }
             }
         }
     }
@@ -639,6 +739,34 @@ priv fn pn_settings(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                 }
             }
         }
+        v.col("backup", ui.Box { gap: 5.0 }) { mut v =>
+            pn_section_label(mut v, p, "eyebrow", "BACKUP")
+            let backup_card = v.style(ui.Style {
+                radius: 10.0, bg: .Some(p.bg),
+            })
+            v.col("backup-card", ui.Box {
+                style: backup_card, gap: 10.0, pad: ui.Insets.xy(14.0, 12.0),
+            }) { mut v =>
+                v.row("copy-row", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                    pn_symbol(mut v, "icon", "externaldrive", 15.0, p.quiet)
+                    v.col("copy", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        label(mut v, "title", "Local backup", 14.5, ui.FACE_SEMIBOLD, p.ink)
+                        label(mut v, "detail",
+                            "Export settings, add-ons and your whole library to ~/Desktop/Bloodstream-Backup.json. Import restores a previous backup.",
+                            12.5, ui.FACE_REGULAR, p.quiet)
+                    }
+                }
+                v.row("backup-actions", ui.Box {
+                    w: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 27.0 },
+                }) { mut v =>
+                    button(mut v, p, "export-backup", "Export backup", true, .ExportBackup)
+                    button(mut v, p, "import-backup", "Import backup", false, .ImportBackup)
+                }
+                if !s.backup_status.is_empty() {
+                    label(mut v, "backup-status", s.backup_status, 12.0, ui.FACE_MEDIUM, p.accent)
+                }
+            }
+        }
         v.col("keyboard", ui.Box { gap: 10.0 }) { mut v =>
             pn_section_label(mut v, p, "eyebrow", "KEYBOARD")
             v.col("app-keys", ui.Box { gap: 7.0, pad: ui.Insets.xy(14.0, 2.0) }) { mut v =>
@@ -730,6 +858,25 @@ priv fn empty_panel(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
         title = "No dated episodes"
         body = "No dated episodes found. Add a series to Favorites to follow its releases."
         icon = "calendar"
+    } else if r == "search" {
+        eyebrow = "SEARCH"
+        if has_query {
+            title = "No matches for “${short(s.page.query.trim(), 34)}”"
+            body = if s.page.search_type.is_empty() {
+                "Try another title, or check that your catalog add-ons are enabled."
+            } else {
+                "Try another title, or switch the type filter to All."
+            }
+        } else {
+            title = "Search movies & series"
+            body = "Type a title in the search bar to search Cinemeta and your enabled add-ons."
+        }
+        icon = "magnifyingglass"
+    } else if r == "shelf" && !s.page.genre.trim().is_empty() {
+        eyebrow = "FILTERED"
+        title = "No titles in ${short(s.page.genre.trim(), 24)}"
+        body = "Try another genre or clear the filter to see the whole shelf."
+        icon = "line.3.horizontal.decrease.circle"
     } else if r == "episodes" {
         eyebrow = "EPISODES"
         title = "No episodes found"
@@ -757,9 +904,10 @@ priv fn empty_panel(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
         icon = "tv"
     }
     let width: f32 = std.num.min(available, 520.0)
+    let has_genre = !s.page.genre.trim().is_empty()
     let action = r == "streams" || r == "subtitles" || r == "calendar" || r == "movie" || r == "series"
-        || r == "favorites" || r == "continue" || r == "episodes"
-        || (r == "history" && has_query)
+        || r == "favorites" || r == "continue" || r == "episodes" || r == "search"
+        || (r == "history" && has_query) || (r == "shelf" && has_genre)
     v.col("empty", ui.Box { w: .Fixed(available), align: .Center, pad: ui.Insets.xy(0.0, 34.0) }) { mut v =>
         v.col("inner", ui.Box { w: .Fixed(width), align: .Center, gap: 10.0 }) { mut v =>
             pn_empty_mark(mut v, p, icon)
@@ -778,9 +926,15 @@ priv fn empty_panel(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                         button(mut v, p, "series", "Browse series", true, .Navigate("series"))
                     } else if r == "episodes" {
                         button(mut v, p, "addons", "Manage add-ons", false, .Navigate("addons"))
+                    } else if r == "search" {
+                        button(mut v, p, "clear", "Clear search", true, .Clear)
+                    } else if r == "shelf" {
+                        button(mut v, p, "clear-genre", "Clear genre", true, .Genre(""))
                     } else if r == "movie" || r == "series" || r == "favorites" || r == "continue" {
                         if has_query {
                             button(mut v, p, "clear", "Clear search", true, .Clear)
+                        } else if (r == "movie" || r == "series") && has_genre {
+                            button(mut v, p, "clear-genre", "Clear genre", true, .Genre(""))
                         } else if r == "movie" || r == "series" {
                             button(mut v, p, "refresh", "Refresh", true, .Refresh)
                         } else {
@@ -810,6 +964,7 @@ priv fn panels(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
     if r == "link" { pn_link(mut v, p, s, available); return }
     if r == "addons" { pn_addons(mut v, p, s, available); return }
     if r == "calendar" { pn_calendar(mut v, p, s, available); return }
+    if r == "search" { pn_search(mut v, p, s, available); return }
     if r == "streams" { pn_streams(mut v, p, s, available); return }
     if r == "episodes" { pn_episodes(mut v, p, s, available); return }
     if r == "subtitles" { pn_subtitles(mut v, p, s, available); return }
