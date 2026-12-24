@@ -22,6 +22,9 @@ test "parse defaults with minimal arguments" {
     assert opts.max_dl_kbps == 0
     assert opts.max_ul_kbps == 0
     assert opts.net_interface == ""
+    assert opts.audio_lang == ""
+    assert opts.sub_lang == ""
+    assert opts.sub_delay_ms == 0
 }
 
 test "parse every option" {
@@ -285,4 +288,106 @@ test "stdin config headers reject CRLF NUL empty names and never leak values" {
     assert crlf_value.contains("header") && !crlf_value.contains("secret") && !crlf_value.contains("Bearer")
     let nul_value = stdin_error("{\"source\":\"https://a.example/x\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer secret\\u0000tail\"}]}")
     assert nul_value.contains("header") && !nul_value.contains("secret")
+}
+
+test "parse language options and subtitle delay" {
+    let opts = try {
+        parse([
+            "--audio-lang", "jpn",
+            "--sub-lang", "spa",
+            "--sub-delay-ms", "-500",
+            "--", "/movie.mkv",
+        ])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert opts.audio_lang == "jpn" && opts.sub_lang == "spa" && opts.sub_delay_ms == -500
+    let off = try {
+        parse(["--sub-lang", "off", "--sub-delay-ms", "1250", "--", "/movie.mkv"])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert off.sub_lang == "off" && off.sub_delay_ms == 1250
+    let list = try {
+        parse(["--audio-lang", "eng,jpn", "--sub-lang", "eng,spa", "--", "/movie.mkv"])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert list.audio_lang == "eng,jpn" && list.sub_lang == "eng,spa"
+    let alias = try {
+        parse(["--audio-lang", "en", "--sub-lang", "ja", "--", "/movie.mkv"])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert alias.audio_lang == "en" && alias.sub_lang == "ja"
+    let bounds = try {
+        parse(["--sub-delay-ms", "60000", "--", "/movie.mkv"])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert bounds.sub_delay_ms == 60000
+    let low = try {
+        parse(["--sub-delay-ms", "-60000", "--", "/movie.mkv"])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert low.sub_delay_ms == -60000
+}
+
+test "rejects invalid languages and subtitle delays" {
+    assert error_of(["--audio-lang"]).contains("requires a value")
+    assert error_of(["--sub-lang"]).contains("requires a value")
+    assert error_of(["--sub-delay-ms"]).contains("requires a value")
+    assert error_of(["--audio-lang", "off", "--", "/a.mkv"]).contains("unsupported audio language")
+    assert error_of(["--audio-lang", "xx", "--", "/a.mkv"]).contains("unsupported audio language")
+    assert error_of(["--audio-lang", "eng,xx", "--", "/a.mkv"]).contains("unsupported audio language")
+    assert error_of(["--audio-lang", "eng,bad\ncode", "--", "/a.mkv"]).contains("unsupported audio language")
+    assert error_of(["--sub-lang", "xx", "--", "/a.mkv"]).contains("unsupported subtitle language")
+    assert error_of(["--sub-lang", "eng,off", "--", "/a.mkv"]).contains("unsupported subtitle language")
+    assert error_of(["--sub-lang", "off,eng", "--", "/a.mkv"]).contains("unsupported subtitle language")
+    assert error_of(["--sub-delay-ms", "abc", "--", "/a.mkv"]).contains("invalid subtitle delay")
+    assert error_of(["--sub-delay-ms", "1.5", "--", "/a.mkv"]).contains("invalid subtitle delay")
+    assert error_of(["--sub-delay-ms", "60001", "--", "/a.mkv"]).contains("between")
+    assert error_of(["--sub-delay-ms", "-60001", "--", "/a.mkv"]).contains("between")
+}
+
+test "stdin config accepts language fields and validates them" {
+    let opts = try {
+        parse_stdin_config("{\"source\":\"https://a.example/x\",\"audio_lang\":\"jpn\",\"sub_lang\":\"off\",\"sub_delay_ms\":-250}")?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert opts.audio_lang == "jpn" && opts.sub_lang == "off" && opts.sub_delay_ms == -250
+    let defaults = try {
+        parse_stdin_config("{\"source\":\"https://a.example/x\"}")?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert defaults.audio_lang == "" && defaults.sub_lang == "" && defaults.sub_delay_ms == 0
+    let lists = try {
+        parse_stdin_config("{\"source\":\"https://a.example/x\",\"audio_lang\":\"eng,spa\",\"sub_lang\":\"fra\"}")?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert lists.audio_lang == "eng,spa" && lists.sub_lang == "fra"
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"audio_lang\":\"off\"}").contains("audio language")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"sub_lang\":\"klingon\"}").contains("subtitle language")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"sub_delay_ms\":70000}").contains("between")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"sub_delay_ms\":\"500\"}").contains("invalid stdin config JSON")
+}
+
+test "mpv language lists and subtitle delay formatting" {
+    assert mpv_language_list("eng") == "eng,en"
+    assert mpv_language_list("jpn") == "jpn,ja"
+    assert mpv_language_list("zho") == "zho,zh"
+    assert mpv_language_list("eng,jpn") == "eng,en,jpn,ja"
+    assert mpv_language_list("en,eng") == "eng,en"
+    assert mpv_language_list("") == ""
+    assert mpv_language_list("off") == ""
+    assert mpv_sub_delay(0) == "0"
+    assert mpv_sub_delay(500) == "0.5"
+    assert mpv_sub_delay(-500) == "-0.5"
+    assert mpv_sub_delay(1250) == "1.25"
+    assert mpv_sub_delay(-2000) == "-2"
+    assert mpv_sub_delay(60000) == "60"
 }

@@ -176,7 +176,7 @@ priv fn pn_streams(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
     v.col("panel-streams", ui.Box { gap: 11.0 }) { mut v =>
         let watched = s.page.watched_keys.contains(s.page.selected.key.clone())
         v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            button(mut v, p, "best", "Play first match", true, .Select(0))
+            button(mut v, p, "play", "Play", true, .PlayBest)
             button(mut v, p, "watched", if watched { "Mark Unwatched" } else { "Mark Watched" }, false, .ToggleWatched)
             subtitle_buttons(mut v, p, s)
             v.spacer("fill", .Fill, .Hug)
@@ -222,6 +222,7 @@ priv fn pn_episodes(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                 if !item.year.is_empty() {
                     label(mut v, "year", short(item.year, 14), 12.0, ui.FACE_MEDIUM, p.quiet)
                 }
+                button(mut v, p, "play", "Play", true, .PlayEpisode(i))
                 pn_symbol(mut v, "go", "chevron.right", 10.5, p.quiet)
             }
         }
@@ -681,6 +682,18 @@ priv fn pn_settings(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                 pn_setting(mut v, p, s, SettingCopy { key: "autoplay", icon: "play.circle", title: "Autoplay",
                     detail: "Start the next episode automatically when one finishes.",
                     value: if s.prefs.autoplay { "On" } else { "Off" } }, s.prefs.autoplay, .Autoplay)
+                pn_rule(mut v, p, "rule-audio")
+                pn_setting(mut v, p, s, SettingCopy { key: "audio-lang", icon: "speaker.wave.2", title: "Audio language",
+                    detail: "Prefer this audio track when a stream offers several languages.",
+                    value: lang_label(s.prefs.audio_lang) }, s.prefs.audio_lang != "eng", .AudioLang)
+                pn_rule(mut v, p, "rule-sub-lang")
+                pn_setting(mut v, p, s, SettingCopy { key: "sub-lang", icon: "captions.bubble", title: "Subtitle language",
+                    detail: "Match external subtitles automatically; choose Off to disable them.",
+                    value: lang_label(s.prefs.sub_lang) }, s.prefs.sub_lang != "eng", .SubLang)
+                pn_rule(mut v, p, "rule-sub-delay")
+                pn_setting(mut v, p, s, SettingCopy { key: "sub-delay", icon: "timer", title: "Subtitle delay",
+                    detail: "Default subtitle offset for new playback (adjust live with z / x).",
+                    value: sub_delay_label(s.prefs.sub_delay_ms) }, s.prefs.sub_delay_ms != 0, .SubDelay)
             }
         }
         v.col("network", ui.Box { gap: 5.0 }) { mut v =>
@@ -782,7 +795,12 @@ priv fn pn_settings(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                 v.row("keys", ui.Box { align: .Center, gap: 22.0 }) { mut v =>
                     pn_shortcut(mut v, p, "pause", "Space", "Pause")
                     pn_shortcut(mut v, p, "full", "f", "Fullscreen")
+                    pn_shortcut(mut v, p, "audio", "#", "Audio track")
                     pn_shortcut(mut v, p, "subs", "j", "Subtitles")
+                }
+                v.row("keys-more", ui.Box { align: .Center, gap: 22.0 }) { mut v =>
+                    pn_shortcut(mut v, p, "sub-delay", "z / x", "Subtitle delay")
+                    pn_shortcut(mut v, p, "speed", "[ / ]", "Playback speed")
                     pn_shortcut(mut v, p, "close", "q", "Close")
                 }
             }

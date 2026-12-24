@@ -17,8 +17,23 @@ pub struct Session {
     pub stats: str = ""
     pub torrent_stats: PlaybackStats = PlaybackStats {}
     pub error: str = ""
+    // Subtitle passed to the player, preserved across source fallback.
+    pub subtitle: str = ""
+    // Next-episode queue for autoplay ("keep playing").
     pub queue: Vec<Item> = []
+    // Remaining source candidates for automatic fallback after an early error.
+    pub fallback: Vec<Item> = []
+    pub source_number: u64 = 1
+    pub source_total: u64 = 1
+    // Resume position requested for this attempt; position alone may start
+    // above the fallback threshold without playback having reached it yet.
+    pub requested_position: u64 = 0
+    // True once playback reports a position past the fallback threshold.
+    pub past_threshold: bool = false
 }
+
+pub const FALLBACK_THRESHOLD_SECONDS: u64 = 5
+pub const MAX_FALLBACK_SOURCES: u64 = 3
 
 /// Parses structured `STATS peers=.. dl_kbps=.. ul_kbps=.. buf_pct=.. state=..`
 /// output from the native torrent engine. Unknown or malformed fields default
@@ -105,8 +120,10 @@ pub fn progress(mut session: Session, line: str) -> bool {
         let values = line.split(" ")
         if values.len() == 3 {
             let pos = seconds(values[1])
+            let raw_pos = std.num.parse_f64(values[1]) ?? 0.0
             let length = seconds(values[2])
             if length > 0 { session.duration = length }
+            if raw_pos > FALLBACK_THRESHOLD_SECONDS.to_f64() { session.past_threshold = true }
             if pos > 0 && session.position != pos {
                 session.position = pos
                 return true
@@ -130,10 +147,13 @@ pub struct PlayerConfig {
     pub max_dl_kbps: u64 = 0
     pub max_ul_kbps: u64 = 0
     pub net_interface: str = ""
+    pub audio_lang: str = ""
+    pub sub_lang: str = ""
+    pub sub_delay_ms: i64 = 0
 }
 
-/// The player receives its source, start position, subtitle, headers and
-/// network controls over stdin so secrets never appear in process argv.
+/// The player receives its source, start position, subtitle, headers, track
+/// languages and network controls over stdin so secrets never appear in argv.
 pub fn player_config(
     media: Item,
     start: u64,
@@ -143,6 +163,9 @@ pub fn player_config(
     max_dl_kbps: u64,
     max_ul_kbps: u64,
     net_interface: str,
+    audio_lang: str,
+    sub_lang: str,
+    sub_delay_ms: i64,
 ) -> PlayerConfig {
     let index: i32 = if media.index >= 0 && media.index <= 2147483647 { media.index.to_i32() } else { -1 }
     let title = if media.title.trim().is_empty() { "" } else { media.title.clone() }
@@ -159,6 +182,9 @@ pub fn player_config(
         max_dl_kbps: max_dl_kbps,
         max_ul_kbps: max_ul_kbps,
         net_interface: net_interface.clone(),
+        audio_lang: audio_lang.clone(),
+        sub_lang: sub_lang.clone(),
+        sub_delay_ms: sub_delay_ms,
     }
 }
 
@@ -171,8 +197,12 @@ pub fn player_stdin_config(
     max_dl_kbps: u64,
     max_ul_kbps: u64,
     net_interface: str,
+    audio_lang: str,
+    sub_lang: str,
+    sub_delay_ms: i64,
 ) -> str {
-    std.json.encode(player_config(media, start, path, subtitle, headless, max_dl_kbps, max_ul_kbps, net_interface))
+    std.json.encode(player_config(media, start, path, subtitle, headless,
+        max_dl_kbps, max_ul_kbps, net_interface, audio_lang, sub_lang, sub_delay_ms))
 }
 
 pub fn player_launch_args() -> Vec<str> {
@@ -227,6 +257,181 @@ pub fn direct(source: str) -> Item {
         else if parts.len() > 2 { let host = parts[2].split("@"); host.try_pop() ?? "Network stream" }
         else { "Network stream" }
     Item { key: "direct:$source", title, source: source.clone() }
+}
+
+pub struct PlayQueue {
+    pub primary: Item = Item {}
+    pub fallback: Vec<Item> = []
+}
+
+/// Ranks a stream list with the current quality/safety preferences and keeps
+/// the top source plus up to `max_fallback` remaining candidates.
+pub fn select_play_best(mut items: Vec<Item>, prefs: RankPrefs, max_fallback: u64) -> Option<PlayQueue> {
+    let ranked = rank_streams(mut items, prefs)
+    if ranked.is_empty() { return .None }
+    let fallback = Vec.new<Item>()
+    let extra = std.num.min(max_fallback, ranked.len() - 1)
+    for i in 1..1 + extra {
+        fallback.push(ranked[i].clone())
+    }
+    .Some(PlayQueue { primary: ranked[0].clone(), fallback: fallback })
+}
+
+@derive(Copy, Eq)
+pub enum FallbackAction {
+    Stay
+    Next
+    Exhausted
+}
+
+/// Decides what to do after the player exits. Automatic fallback only applies
+/// to an error before playback ever crossed the 5-second threshold, and never
+/// after a manual stop, a normal finish, or media that already played past it.
+pub fn decide_fallback(session: Session, manually_stopped: bool, player_failed: bool) -> FallbackAction {
+    if manually_stopped { return .Stay }
+    if session.finished { return .Stay }
+    if session.past_threshold { return .Stay }
+    if session.position > FALLBACK_THRESHOLD_SECONDS && session.position > session.requested_position {
+        return .Stay
+    }
+    let failed = !session.error.is_empty() || player_failed
+    if !failed { return .Stay }
+    if session.source_number < session.source_total && !session.fallback.is_empty() { return .Next }
+    .Exhausted
+}
+
+pub fn fallback_trying_status(failed_source: u64, next_source: u64, total: u64) -> str {
+    "Source $failed_source failed — trying next source ($next_source/$total)..."
+}
+
+pub fn fallback_exhausted_status(total: u64, reason: str) -> str {
+    let clean = reason.trim()
+    if total <= 1u64 {
+        if clean.is_empty() { return "Playback failed." }
+        return "Playback failed — $clean"
+    }
+    if clean.is_empty() { "All $total sources failed." } else { "All $total sources failed — $clean" }
+}
+
+priv fn sl_is_sep(b: u8) -> bool {
+    !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9'))
+}
+
+priv fn sl_has_token(hay: str, needle: str) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        let same = true
+        for k in 0..needle.len() {
+            if std.text.byte(hay, i + k) != std.text.byte(needle, k) {
+                same = false
+                break
+            }
+        }
+        if same {
+            let before = i == 0 || sl_is_sep(std.text.byte(hay, i - 1))
+            let after = i + needle.len() == hay.len() || sl_is_sep(std.text.byte(hay, i + needle.len()))
+            if before && after { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sl_canonical(raw: str) -> str {
+    match raw {
+        "eng" | "en" => "eng",
+        "jpn" | "ja" => "jpn",
+        "spa" | "es" => "spa",
+        "fra" | "fre" | "fr" => "fra",
+        "deu" | "ger" | "de" => "deu",
+        "kor" | "ko" => "kor",
+        "por" | "pt" => "por",
+        "ita" | "it" => "ita",
+        "rus" | "ru" => "rus",
+        "ara" | "ar" => "ara",
+        "zho" | "chi" | "zh" => "zho",
+        _ => "",
+    }
+}
+
+priv fn sl_code_tokens(code: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match code {
+        "eng" => { out.push("eng"); out.push("en") }
+        "jpn" => { out.push("jpn"); out.push("ja") }
+        "spa" => { out.push("spa"); out.push("es") }
+        "fra" => { out.push("fra"); out.push("fre"); out.push("fr") }
+        "deu" => { out.push("deu"); out.push("ger"); out.push("de") }
+        "kor" => { out.push("kor"); out.push("ko") }
+        "por" => { out.push("por"); out.push("pt") }
+        "ita" => { out.push("ita"); out.push("it") }
+        "rus" => { out.push("rus"); out.push("ru") }
+        "ara" => { out.push("ara"); out.push("ar") }
+        "zho" => { out.push("zho"); out.push("chi"); out.push("zh") }
+        _ => {}
+    }
+    out
+}
+
+priv fn sl_name(code: str) -> str {
+    match code {
+        "eng" => "english",
+        "jpn" => "japanese",
+        "spa" => "spanish",
+        "fra" => "french",
+        "deu" => "german",
+        "kor" => "korean",
+        "por" => "portuguese",
+        "ita" => "italian",
+        "rus" => "russian",
+        "ara" => "arabic",
+        "zho" => "chinese",
+        _ => "",
+    }
+}
+
+priv fn sl_lang_score(item: Item, code: str) -> u64 {
+    let tokens = sl_code_tokens(code)
+    let name = sl_name(code)
+    let meta = std.text.ascii_lower_str(item.lang.trim())
+    if !meta.is_empty() {
+        if meta == code { return 3 }
+        for token in tokens { if meta == token { return 3 } }
+        if !name.is_empty() && meta == name { return 3 }
+    }
+    let title = std.text.ascii_lower_str(item.title)
+    for token in tokens { if sl_has_token(title, token) { return 2 } }
+    if !name.is_empty() && sl_has_token(title, name) { return 1 }
+    0
+}
+
+priv fn subtitle_matches_lang(item: Item, sub_lang: str) -> bool {
+    let pref = std.text.ascii_lower_str(sub_lang.trim())
+    if pref.is_empty() || pref == "off" { return false }
+    let code = sl_canonical(pref)
+    if code.is_empty() { return false }
+    sl_lang_score(item, code) > 0
+}
+
+/// Picks the best external subtitle match for the preferred language. Returns
+/// none when subtitles are off, the list is empty, or no track matches.
+pub fn pick_auto_subtitle(items: Vec<Item>, sub_lang: str) -> Option<Item> {
+    let pref = std.text.ascii_lower_str(sub_lang.trim())
+    if pref == "off" || items.is_empty() { return .None }
+    if pref.is_empty() { return .Some(items[0].clone()) }
+    let code = sl_canonical(pref)
+    if code.is_empty() { return .None }
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    for i in 0..items.len() {
+        let score = sl_lang_score(items[i], code)
+        if score > best_score {
+            best_score = score
+            best = .Some(i)
+        }
+    }
+    if best is .Some(i) { .Some(items[i].clone()) } else { .None }
 }
 
 test "only an explicit end marks media complete" {
@@ -292,7 +497,8 @@ test "player stdin config carries source headers and playback state" {
             Header { name: "Authorization", value: "Bearer top-secret" },
         ],
     }
-    let encoded = player_stdin_config(item, 42, "/tmp/cache", "/subs/en.srt", true, 5120, 250, "en0")
+    let encoded = player_stdin_config(item, 42, "/tmp/cache", "/subs/en.srt", true,
+        5120, 250, "en0", "jpn", "spa", -500)
     let cfg = std.json.decode<PlayerConfig>(encoded)?
     assert cfg.source == "https://cdn.example/secret-token/video.mkv"
     assert cfg.cache == "/tmp/cache/Torrents"
@@ -303,15 +509,160 @@ test "player stdin config carries source headers and playback state" {
     assert cfg.headless
     assert cfg.headers.len() == 2 && cfg.headers[1].value == "Bearer top-secret"
     assert cfg.max_dl_kbps == 5120 && cfg.max_ul_kbps == 250 && cfg.net_interface == "en0"
+    assert cfg.audio_lang == "jpn" && cfg.sub_lang == "spa" && cfg.sub_delay_ms == -500
     let launch = player_launch_args()
     assert launch.len() == 1 && launch[0] == "--stdin-config"
     assert !launch.contains("https://cdn.example/secret-token/video.mkv")
     assert !launch.contains("Bearer top-secret")
 
     let local = Item { source: "/Movies/one.torrent", index: -1 }
-    let local_cfg = std.json.decode<PlayerConfig>(player_stdin_config(local, 0, "cache", "", false, 0, 0, ""))?
+    let local_cfg = std.json.decode<PlayerConfig>(player_stdin_config(local, 0, "cache", "", false,
+        0, 0, "", "", "", 0))?
     assert local_cfg.source == "/Movies/one.torrent"
     assert local_cfg.cache == "cache/Torrents"
     assert local_cfg.index == -1 && local_cfg.start == 0.0 && !local_cfg.start_set
     assert !local_cfg.headless && local_cfg.headers.is_empty()
+    assert local_cfg.audio_lang == "" && local_cfg.sub_lang == "" && local_cfg.sub_delay_ms == 0
+    let legacy_cfg = std.json.decode<PlayerConfig>("{\"source\":\"https://a.example/x\"}")?
+    assert legacy_cfg.audio_lang == "" && legacy_cfg.sub_lang == "" && legacy_cfg.sub_delay_ms == 0
+}
+
+test "auto subtitle picks the preferred language and skips off" {
+    let subs: Vec<Item> = [
+        Item { key: "s1", title: "spa - Spanish (OpenSubtitles)", source: "https://s.example/es.srt" },
+        Item { key: "s2", title: "eng - English (OpenSubtitles)", source: "https://s.example/en.srt" },
+        Item { key: "s3", title: "jpn - Japanese (OpenSubtitles)", source: "https://s.example/ja.srt" },
+    ]
+    let pick = pick_auto_subtitle(subs, "eng") ?? Item {}
+    assert pick.source == "https://s.example/en.srt"
+    let jp = pick_auto_subtitle(subs, "jpn") ?? Item {}
+    assert jp.source == "https://s.example/ja.srt"
+    assert pick_auto_subtitle(subs, "off") is .None
+    assert pick_auto_subtitle([], "eng") is .None
+    assert pick_auto_subtitle(subs, "deu") is .None
+    let first = pick_auto_subtitle(subs, "") ?? Item {}
+    assert first.source == "https://s.example/es.srt"
+    let meta = Item { title: "Track 1", lang: "en", source: "https://s.example/meta.srt" }
+    assert subtitle_matches_lang(meta, "eng")
+    assert !subtitle_matches_lang(meta, "jpn")
+    let title_only = Item { title: "English SDH", lang: "", source: "https://s.example/en2.srt" }
+    let found = pick_auto_subtitle([subs[0].clone(), title_only], "eng") ?? Item {}
+    assert found.source == "https://s.example/en2.srt"
+    // Metadata match outranks a title match.
+    let both: Vec<Item> = [
+        Item { title: "eng - English", lang: "", source: "https://s.example/title.srt" },
+        Item { title: "Track 2", lang: "eng", source: "https://s.example/meta.srt" },
+    ]
+    let meta_pick = pick_auto_subtitle(both, "eng") ?? Item {}
+    assert meta_pick.source == "https://s.example/meta.srt"
+    // Avoid matching short codes inside unrelated words.
+    let word = Item { title: "OpenSubtitles sample", source: "https://s.example/x.srt" }
+    assert !subtitle_matches_lang(word, "eng")
+}
+
+test "play best ranks sources and stores a bounded fallback queue" {
+    let items: Vec<Item> = [
+        Item { key: "cam", title: "Cam 1080p", source: "https://s.example/cam", filename: "Movie.CAM.1080p" },
+        Item { key: "720", title: "720p", source: "https://s.example/720", filename: "Movie.720p.WEB-DL.x264" },
+        Item { key: "1080", title: "1080p", source: "https://s.example/1080", filename: "Movie.1080p.WEB-DL.x264" },
+        Item { key: "4k", title: "4K", source: "https://s.example/4k", filename: "Movie.2160p.BluRay.x265" },
+        Item { key: "extra", title: "Other", source: "https://s.example/extra", filename: "Movie.480p.WEB-DL.x264" },
+    ]
+    let prefs = RankPrefs { resolution: 2, safety: Safety.Balanced, prefer_cached: true }
+    let plan = select_play_best(mut items, prefs, MAX_FALLBACK_SOURCES) ?? PlayQueue {}
+    assert plan.primary.key == "1080"
+    assert plan.fallback.len() == 3
+    assert plan.fallback[0].key != "cam" && plan.fallback[1].key != "cam" && plan.fallback[2].key != "cam"
+    let strict = select_play_best(mut items, RankPrefs { resolution: 0, safety: Safety.Strict, prefer_cached: true }, 1) ?? PlayQueue {}
+    assert strict.primary.key != "cam"
+    assert strict.fallback.len() == 1
+    let only_unsafe: Vec<Item> = [Item { key: "cam", source: "https://s.example/cam", filename: "Movie.CAM.1080p" }]
+    assert select_play_best(mut only_unsafe, RankPrefs { resolution: 0, safety: Safety.Strict, prefer_cached: true }, 3) is .None
+    let empty: Vec<Item> = []
+    assert select_play_best(mut empty, prefs, 3) is .None
+}
+
+test "fallback decision stops on manual stop success and exhaustion" {
+    let candidate = Item { key: "next", source: "https://s.example/next" }
+    let session = Session {
+        source_number: 1,
+        source_total: 3,
+        fallback: [candidate.clone(), Item { key: "third", source: "https://s.example/third" }],
+    }
+    assert decide_fallback(session.clone(), true, true) is .Stay
+    assert decide_fallback(session, false, false) is .Stay
+
+    let early_error = Session {
+        error: "connection refused",
+        source_number: 1,
+        source_total: 3,
+        fallback: [candidate.clone(), Item { key: "third", source: "https://s.example/third" }],
+    }
+    assert decide_fallback(early_error, false, false) is .Next
+    assert decide_fallback(early_error, true, false) is .Stay
+
+    let past = Session {
+        error: "connection refused",
+        position: 6,
+        past_threshold: true,
+        source_number: 1,
+        source_total: 3,
+        fallback: [candidate.clone()],
+    }
+    assert decide_fallback(past, false, false) is .Stay
+    let past_by_position = Session {
+        error: "connection refused",
+        position: 6,
+        source_number: 1,
+        source_total: 3,
+        fallback: [candidate.clone()],
+    }
+    assert decide_fallback(past_by_position, false, false) is .Stay
+    // A resumed item starts above 5s but an immediate failure is still early.
+    let resumed_early = Session {
+        error: "connection refused",
+        position: 42,
+        requested_position: 42,
+        source_number: 1,
+        source_total: 2,
+        fallback: [candidate.clone()],
+    }
+    assert decide_fallback(resumed_early, false, false) is .Next
+
+    let finished = Session {
+        finished: true,
+        error: "late error",
+        source_number: 1,
+        source_total: 3,
+        fallback: [candidate.clone()],
+    }
+    assert decide_fallback(finished, false, false) is .Stay
+
+    let last = Session {
+        error: "403 forbidden",
+        source_number: 3,
+        source_total: 3,
+        fallback: [],
+    }
+    assert decide_fallback(last, false, false) is .Exhausted
+    let single = Session { error: "dead torrent", source_number: 1, source_total: 1 }
+    assert decide_fallback(single, false, false) is .Exhausted
+    let single_crash = Session {}
+    assert decide_fallback(single_crash, false, true) is .Exhausted
+    assert fallback_trying_status(1, 2, 4) == "Source 1 failed — trying next source (2/4)..."
+    assert fallback_exhausted_status(3, "403 forbidden") == "All 3 sources failed — 403 forbidden"
+    assert fallback_exhausted_status(1, "dead torrent") == "Playback failed — dead torrent"
+    assert fallback_exhausted_status(2, "") == "All 2 sources failed."
+}
+
+test "progress tracks whether playback crossed the fallback threshold" {
+    let session = Session { source_number: 1, source_total: 2, fallback: [Item {}] }
+    let _ = progress(mut session, "PROGRESS 4.9 100")
+    assert session.position == 4
+    assert !session.past_threshold
+    assert progress(mut session, "PROGRESS 5.1 100")
+    assert session.past_threshold
+    let _ = progress(mut session, "ERROR 403 forbidden")
+    assert session.error == "403 forbidden"
+    assert decide_fallback(session, false, true) is .Stay
 }

@@ -157,6 +157,8 @@ priv fn show(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services 
 
 priv fn request(mut s: State, mut rt: Runtime, action: str, a: str, b: str) needs { Services } {
     stop_child(mut rt.fetch)
+    s.auto_sub_fetch = false
+    s.auto_sub_key = ""
     s.loading = true
     rt.response = ""
     rt.fetch_action = action.clone()
@@ -187,8 +189,22 @@ priv fn request_browse(
     request(mut s, mut rt, "browse", typ.clone(), req)
 }
 
+priv fn request_auto_subtitles(mut s: State, mut rt: Runtime) needs { Services } {
+    if s.prefs.sub_lang == "off" || !s.page.subtitle.is_empty() { return }
+    if s.page.route != "streams" || s.page.selected.id.is_empty() { return }
+    stop_child(mut rt.fetch)
+    s.auto_sub_fetch = true
+    s.auto_sub_key = s.page.selected.key.clone()
+    rt.response = ""
+    launch(mut rt.fetch, "${rt.bin}/bloodstream-addons", [
+        rt.root.clone(), "subtitles", s.page.selected.r#type.clone(), s.page.selected.id.clone(),
+    ])
+}
+
 priv fn reload(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
     stop_child(mut rt.fetch)
+    s.auto_sub_fetch = false
+    s.auto_sub_key = ""
     s.loading = false
     s.error = ""
     s.page.items.clear()
@@ -271,20 +287,128 @@ priv fn reload(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Service
     if r == "settings" { refresh_cache_budget(mut s, rt) }
     show(mut s, mut rt, mut sh)
 }
-priv fn start(mut s: State, mut rt: Runtime, item: Item, move queue: Vec<Item>) needs { Services } {
+
+priv fn source_media(base: Item, stream: Item) -> Item {
+    let media = base.clone()
+    media.source = stream.source.clone()
+    media.index = stream.index
+    media.headers = stream.headers.clone()
+    media.not_web_ready = stream.not_web_ready
+    media
+}
+
+priv fn episode_queue(mut s: State, media_id: str) -> Vec<Item> {
+    let queue: Vec<Item> = []
+    if !s.back.is_empty() {
+        let previous = s.back[s.back.len()-1]
+        if previous.route == "episodes" {
+            for j in 0..previous.items.len() {
+                if previous.items[j].id == media_id {
+                    queue = previous.items.slice(j+1, previous.items.len())
+                    break
+                }
+            }
+        }
+    }
+    queue
+}
+
+priv fn launch_playback(
+    mut s: State,
+    mut rt: Runtime,
+    media: Item,
+    move queue: Vec<Item>,
+    move fallback: Vec<Item>,
+    source_number: u64,
+    source_total: u64,
+) needs { Services } {
     stop_child(mut rt.player)
+    let subtitle = if source_number > 1u64 { rt.session.subtitle.clone() } else { s.page.subtitle.clone() }
     let pos: u64 = 0
-    if !s.private_session && library_get(rt.db, item.key) is .Some(rec) {
+    if !s.private_session && library_get(rt.db, media.key) is .Some(rec) {
         if !rec.finished { pos = rec.position }
     }
-    rt.session = Session { media: item.clone(), position: pos, queue: move queue }
-    let config = player_stdin_config(item, pos, rt.cache, s.page.subtitle, rt.headless,
-        s.prefs.max_dl_kbps, s.prefs.max_ul_kbps, s.prefs.net_interface)
+    rt.session = Session {
+        media: media.clone(),
+        position: pos,
+        subtitle: subtitle.clone(),
+        queue: move queue,
+        fallback: move fallback,
+        source_number: source_number,
+        source_total: source_total,
+        requested_position: pos,
+    }
+    let config = player_stdin_config(media, pos, rt.cache, subtitle, rt.headless,
+        s.prefs.max_dl_kbps, s.prefs.max_ul_kbps, s.prefs.net_interface,
+        s.prefs.audio_lang, s.prefs.sub_lang, s.prefs.sub_delay_ms)
     launch_stdin(mut rt.player, "${rt.bin}/bloodstream-player", player_launch_args(), config)
     s.playing = true
     s.play_percent = 0.0
-    s.status = "Opening ${item.title}…"
+    s.status = "Opening ${media.title}…"
     s.error = ""
+}
+
+priv fn start(mut s: State, mut rt: Runtime, item: Item, move queue: Vec<Item>) needs { Services } {
+    launch_playback(mut s, mut rt, item, move queue, Vec.new<Item>(), 1u64, 1u64)
+}
+
+priv fn play_best(mut s: State, mut rt: Runtime) -> bool needs { Services } {
+    if s.page.route != "streams" || s.loading || s.page.items.is_empty() { return false }
+    let sorted = Vec.new<Item>()
+    for item in s.page.items {
+        if linked(item.source) { sorted.push(item.clone()) }
+    }
+    let plan_opt = select_play_best(mut sorted, rank_prefs(s.prefs), MAX_FALLBACK_SOURCES)
+    let .Some(plan) = plan_opt else {
+        s.error = "No playable sources found."
+        return false
+    }
+    let primary = source_media(s.page.selected, plan.primary)
+    let fallback = Vec.new<Item>()
+    for candidate in plan.fallback {
+        fallback.push(source_media(s.page.selected, candidate))
+    }
+    let queue = episode_queue(mut s, primary.id)
+    let total = 1u64 + fallback.len()
+    launch_playback(mut s, mut rt, primary, move queue, move fallback, 1u64, total)
+    true
+}
+
+/// Called once the player process exits. Advances the fallback queue only for
+/// an early error; manual stops never reach here because Msg.Stop clears
+/// playback first. Returns true when a replacement player was launched.
+priv fn handle_player_exit(mut s: State, mut rt: Runtime, player_failed: bool) -> bool needs { Services } {
+    let action = decide_fallback(rt.session, false, player_failed)
+    let reason = if !rt.session.error.is_empty() { rt.session.error.clone() }
+        else if player_failed { "The player stopped unexpectedly." }
+        else { "" }
+    match action {
+        .Next => {
+            let failed_no = rt.session.source_number
+            let total = rt.session.source_total
+            let next = rt.session.fallback[0].clone()
+            let rest = rt.session.fallback.slice(1, rt.session.fallback.len())
+            let queue = rt.session.queue.clone()
+            let next_no = failed_no + 1u64
+            launch_playback(mut s, mut rt, next, move queue, move rest, next_no, total)
+            s.status = fallback_trying_status(failed_no, next_no, total)
+            true
+        }
+        .Exhausted => {
+            let msg = fallback_exhausted_status(rt.session.source_total, reason)
+            s.status = msg
+            s.error = ""
+            false
+        }
+        .Stay => {
+            if !rt.session.error.is_empty() || player_failed {
+                s.status = reason.clone()
+            } else {
+                s.status = ""
+            }
+            false
+        }
+    }
 }
 
 priv fn select_item(mut s: State, mut rt: Runtime, mut sh: ui.Window, i: u64) needs { Services } {
@@ -300,21 +424,8 @@ priv fn select_item(mut s: State, mut rt: Runtime, mut sh: ui.Window, i: u64) ne
         }
     } else if s.page.route == "streams" {
         if !linked(item.source) { s.error = "This source is unsupported."; return }
-        let media = s.page.selected.clone()
-        media.source = item.source.clone()
-        media.index = item.index
-        let queue: Vec<Item> = []
-        if !s.back.is_empty() {
-            let previous = s.back[s.back.len()-1]
-            if previous.route == "episodes" {
-                for j in 0..previous.items.len() {
-                    if previous.items[j].id == media.id {
-                        queue = previous.items.slice(j+1, previous.items.len())
-                        break
-                    }
-                }
-            }
-        }
+        let media = source_media(s.page.selected, item)
+        let queue = episode_queue(mut s, media.id)
         start(mut s, mut rt, media, move queue)
     } else if !item.source.is_empty() && is_library(s.page.route) {
         start(mut s, mut rt, item, [])
@@ -527,6 +638,12 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
             }
         }
         .ClearSubtitle => {
+            if s.auto_sub_fetch {
+                stop_child(mut rt.fetch)
+                s.auto_sub_fetch = false
+                s.auto_sub_key = ""
+                rt.response = ""
+            }
             s.page.subtitle = ""
             s.page.subtitle_label = ""
         }
@@ -546,6 +663,7 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
             s.playing = false
             s.status = ""
             rt.auto_next = false
+            rt.session.fallback.clear()
             if is_library(s.page.route) { reload(mut s, mut rt, mut sh) }
         }
         .Clear => {
@@ -652,6 +770,24 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
         }
         .DownloadLimit => s.prefs.max_dl_kbps = next_dl_limit(s.prefs.max_dl_kbps)
         .UploadLimit => s.prefs.max_ul_kbps = next_ul_limit(s.prefs.max_ul_kbps)
+        .AudioLang => s.prefs.audio_lang = next_audio_lang(s.prefs.audio_lang)
+        .SubLang => s.prefs.sub_lang = next_sub_lang(s.prefs.sub_lang)
+        .SubDelay => s.prefs.sub_delay_ms = next_sub_delay(s.prefs.sub_delay_ms)
+        .PlayBest => {
+            if s.page.route != "streams" || s.loading { return }
+            let _ = play_best(mut s, mut rt)
+        }
+        .PlayEpisode(k) => {
+            if s.page.route != "episodes" || s.loading || k >= s.cards.len() { return }
+            let idx = i + k
+            if idx >= s.page.items.len() { return }
+            let item = s.page.items[idx].clone()
+            let old = std.mem.replace(mut s.page, Page { route: "streams", selected: move item })
+            s.back.push(move old)
+            s.field = ""
+            rt.auto_next = true
+            reload(mut s, mut rt, mut sh)
+        }
         .NetInterface(value) => {
             if valid_interface(value) {
                 s.prefs.net_interface = move value

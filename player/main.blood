@@ -116,6 +116,7 @@ priv fn configure(opts: player.cli.Options) -> bool needs { Player, std.sys.Stdi
         if !set_option("force-window", "yes") { return false }
     }
     if !configure_http_headers(opts) { return false }
+    if !configure_languages(opts) { return false }
     if !opts.title.is_empty() {
         if !set_option("force-media-title", opts.title) { return false }
     }
@@ -127,6 +128,25 @@ priv fn configure(opts: player.cli.Options) -> bool needs { Player, std.sys.Stdi
     }
     if opts.start_set {
         if !set_option("start", std.text.show(opts.start)) { return false }
+    }
+    true
+}
+
+// Apply language and subtitle-offset preferences before loading media. mpv
+// matches preferred language lists against embedded and external tracks.
+priv fn configure_languages(opts: player.cli.Options) -> bool needs { Player, std.sys.Stdio } {
+    if !opts.audio_lang.is_empty() {
+        let list = player.cli.mpv_language_list(opts.audio_lang)
+        if !list.is_empty() && !set_option("alang", list) { return false }
+    }
+    if opts.sub_lang == "off" {
+        if !set_option("sid", "no") { return false }
+    } else if !opts.sub_lang.is_empty() {
+        let list = player.cli.mpv_language_list(opts.sub_lang)
+        if !list.is_empty() && !set_option("slang", list) { return false }
+    }
+    if opts.sub_delay_ms != 0 {
+        if !set_option("sub-delay", player.cli.mpv_sub_delay(opts.sub_delay_ms)) { return false }
     }
     true
 }

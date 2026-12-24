@@ -17,7 +17,8 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
     let pending: Vec<Msg> = std.mem.replace(mut s.pending, [])
     for event in move pending {
         if event is .Theme | .Autoplay | .Quality | .Motion | .Safety | .CacheLimit
-            | .DownloadLimit | .UploadLimit | .NetInterface(_) {
+            | .DownloadLimit | .UploadLimit | .NetInterface(_)
+            | .AudioLang | .SubLang | .SubDelay {
             let theme = event is .Theme
             act(mut s, mut rt, mut sh, move event)
             if theme { let _ = sh.set_theme(if s.prefs.light { .Light } else { .Dark }) }
@@ -82,9 +83,40 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
                 if child_failed(rt.fetch) { s.error = "Request failed (${rt.fetch.exit_code}, ${rt.fetch.signal}). Check the connection or manifest URL." }
                 refresh_cache_budget(mut s, rt)
                 show(mut s, mut rt, mut sh)
+                if s.page.route == "streams" && !rt.auto_next && s.page.subtitle.is_empty()
+                    && s.prefs.sub_lang != "off" && !s.page.selected.id.is_empty() {
+                    request_auto_subtitles(mut s, mut rt)
+                }
                 if rt.auto_next && s.page.route == "streams" {
                     rt.auto_next = false
-                    if !s.page.items.is_empty() && s.error.is_empty() { select_item(mut s, mut rt, mut sh, 0) }
+                    if !s.page.items.is_empty() && s.error.is_empty() {
+                        let _ = play_best(mut s, mut rt)
+                    }
+                }
+            }
+        }
+    }
+    if s.auto_sub_fetch {
+        rt.response.push(read_child(mut rt.fetch))
+        if !child_running(rt.fetch) {
+            s.auto_sub_fetch = false
+            changed = true
+            let ok = !child_failed(rt.fetch)
+            let response = std.mem.replace(mut rt.response, "")
+            let same = s.page.route == "streams" && s.page.selected.key == s.auto_sub_key
+            s.auto_sub_key = ""
+            if ok && same && s.page.subtitle.is_empty() && s.prefs.sub_lang != "off" {
+                let parsed = try std.json.decode<Vec<Item>>(response)
+                match move parsed {
+                    .Ok(items) => {
+                        let chosen = pick_auto_subtitle(items, s.prefs.sub_lang)
+                        if chosen is .Some(track) {
+                            s.page.subtitle = track.source.clone()
+                            s.page.subtitle_label = track.title.clone()
+                            s.status = "Matched subtitle: ${short(track.title, 38)}"
+                        }
+                    }
+                    .Err(_) => {}
                 }
             }
         }
@@ -101,7 +133,12 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
             if rt.session.duration > 0 {
                 s.play_percent = std.num.min(100.0, rt.session.position.to_f32() * 100.0 / rt.session.duration.to_f32())
             }
-            if save && !s.private_session {
+            // Do not persist progress from a source that dies before the
+            // fallback threshold; it is not a real viewing position.
+            let meaningful = rt.session.finished
+                || rt.session.position > FALLBACK_THRESHOLD_SECONDS
+                || rt.session.past_threshold
+            if save && meaningful && !s.private_session {
                 if !library_save(rt.db, media.key, media.title, std.json.encode(media),
                     rt.session.position, rt.session.duration, rt.session.finished) {
                     s.error = "Could not save playback progress."
@@ -114,16 +151,29 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
         if !child_running(rt.player) {
             s.playing = false
             changed = true
-            s.status = rt.session.error.clone()
-            if s.status.is_empty() && child_failed(rt.player) { s.status = "The player stopped unexpectedly." }
-            if rt.session.finished && s.prefs.autoplay && !rt.session.queue.is_empty() && s.page.route == "streams" && s.page.selected.key == rt.session.media.key {
-                s.page.selected = rt.session.queue[0].clone()
-                s.page.subtitle = ""
-                s.page.subtitle_label = ""
-                s.page.offset = 0
-                rt.auto_next = true
-                reload(mut s, mut rt, mut sh)
-            } else if is_library(s.page.route) { reload(mut s, mut rt, mut sh) }
+            let player_failed = child_failed(rt.player)
+            let had_error = !rt.session.error.is_empty()
+            // Preserve a normal early close's position, but never persist a
+            // failed source's sub-threshold progress before fallback.
+            if !s.private_session && !had_error && !player_failed && !rt.session.finished
+                && rt.session.position > 0 {
+                let media = rt.session.media
+                if !library_save(rt.db, media.key, media.title, std.json.encode(media),
+                    rt.session.position, rt.session.duration, false) {
+                    s.error = "Could not save playback progress."
+                }
+            }
+            let retrying = handle_player_exit(mut s, mut rt, player_failed)
+            if !retrying {
+                if rt.session.finished && s.prefs.autoplay && !rt.session.queue.is_empty() && s.page.route == "streams" && s.page.selected.key == rt.session.media.key {
+                    s.page.selected = rt.session.queue[0].clone()
+                    s.page.subtitle = ""
+                    s.page.subtitle_label = ""
+                    s.page.offset = 0
+                    rt.auto_next = true
+                    reload(mut s, mut rt, mut sh)
+                } else if is_library(s.page.route) { reload(mut s, mut rt, mut sh) }
+            }
             // The player process has exited; enforce the cache budget now that
             // no torrent files are open (and refresh Settings usage).
             refresh_cache_budget(mut s, rt)
@@ -144,6 +194,9 @@ priv fn run(mut rt: Runtime, capture: str, route: str, select: Option<u64>) -> u
     if s.prefs.motion_mode == 0 { s.system_reduced = query_system_reduce_motion() }
     s.prefs.light = effective_light(s.prefs, s.system_light)
     s.prefs.reduce_motion = effective_reduced(s.prefs, s.system_reduced)
+    if !valid_audio_lang(s.prefs.audio_lang) { s.prefs.audio_lang = "eng" }
+    if !valid_sub_lang(s.prefs.sub_lang) { s.prefs.sub_lang = "eng" }
+    if !valid_sub_delay_ms(s.prefs.sub_delay_ms) { s.prefs.sub_delay_ms = 0 }
     let sh = ui.Window.open(1200.0, 812.0, "Bloodstream", if s.prefs.light { .Light } else { .Dark }, mode)
     if !sh.is_open() { return 2 }
     defer sh.close()
