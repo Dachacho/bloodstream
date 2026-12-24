@@ -1,0 +1,206 @@
+namespace icon
+
+priv fn rgba_at(pixels: [u8], size: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let i = (y.to_u64() * size.to_u64() + x.to_u64()) * 4
+    (pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3])
+}
+
+priv fn luma(c: (u8, u8, u8, u8)) -> f64 {
+    (0.2126 * c.0.to_f64() + 0.7152 * c.1.to_f64() + 0.0722 * c.2.to_f64()) / 255.0
+}
+
+priv fn spread(c: (u8, u8, u8, u8)) -> u8 {
+    let hi = std.num.max(c.0, std.num.max(c.1, c.2))
+    let lo = std.num.min(c.0, std.num.min(c.1, c.2))
+    hi - lo
+}
+
+test "iconset lists Apple's ten entries" {
+    assert ICONSET.len() == 10
+    assert ICONSET[0].name == "icon_16x16.png" && ICONSET[0].size == 16
+    assert ICONSET[1].name == "icon_16x16@2x.png" && ICONSET[1].size == 32
+    assert ICONSET[2].name == "icon_32x32.png" && ICONSET[2].size == 32
+    assert ICONSET[3].name == "icon_32x32@2x.png" && ICONSET[3].size == 64
+    assert ICONSET[4].name == "icon_128x128.png" && ICONSET[4].size == 128
+    assert ICONSET[5].name == "icon_128x128@2x.png" && ICONSET[5].size == 256
+    assert ICONSET[6].name == "icon_256x256.png" && ICONSET[6].size == 256
+    assert ICONSET[7].name == "icon_256x256@2x.png" && ICONSET[7].size == 512
+    assert ICONSET[8].name == "icon_512x512.png" && ICONSET[8].size == 512
+    assert ICONSET[9].name == "icon_512x512@2x.png" && ICONSET[9].size == 1024
+    assert CANVAS == 1024
+}
+
+test "signed distances shape the squircle and the play mark" {
+    // Squircle: flat on the axes, rounded at the corners, centre deep inside.
+    assert squircle_sdf(0.0, 0.0) < -0.9
+    assert squircle_sdf(0.5, 0.0) < -0.4
+    assert std.f64.abs(squircle_sdf(1.0, 0.0)) < 0.02
+    assert std.f64.abs(squircle_sdf(0.0, -1.0)) < 0.02
+    assert squircle_sdf(0.99, 0.99) > 0.02
+    assert squircle_sdf(1.02, 0.0) > 0.01
+
+    // Triangle orientation: negative inside, positive outside.
+    let ta = v2(-1.0, -1.0)
+    let tb = v2(1.0, -1.0)
+    let tc = v2(0.0, 1.0)
+    assert sd_triangle(v2(0.0, 0.0), ta, tb, tc) < -0.2
+    assert sd_triangle(v2(0.0, -1.5), ta, tb, tc) > 0.4
+
+    // The mark: body, streaming tail, and clear space around it inside the tile.
+    let m = make_mark(1.0)
+    assert mark_sdf(m, -0.1, 0.0) < -0.2
+    assert mark_sdf(m, 0.3, 0.0) < -0.05
+    assert mark_sdf(m, -0.6, 0.45) < 0.0
+    assert mark_sdf(m, -0.75, 0.5) < 0.0
+    assert mark_sdf(m, 0.0, -0.9) > 0.05
+    assert mark_sdf(m, 0.9, 0.0) > 0.05
+    assert mark_sdf(m, -0.99, 0.0) > 0.02
+    assert mark_sdf(m, 0.0, 0.9) > 0.05
+    // The tail is strictly to the lower left of the body, not a symmetric blob.
+    assert mark_sdf(m, 0.2, -0.55) > mark_sdf(m, -0.1, -0.55)
+    assert mark_sdf(m, -0.72, 0.5) < mark_sdf(m, -0.72, -0.5)
+}
+
+test "size adjustments keep small icons bold" {
+    assert mark_scale(16) > mark_scale(32)
+    assert mark_scale(32) > 1.0
+    assert mark_scale(64) == 1.0
+    assert mark_scale(1024) == 1.0
+    assert supersample(16) == 8
+    assert supersample(64) == 4
+    assert supersample(1024) == 2
+    // Scaling pushes the body's flat left edge outward, while the tail stays attached.
+    let regular = make_mark(1.0)
+    let small = make_mark(mark_scale(16))
+    assert small.r > regular.r
+    assert mark_sdf(regular, -0.52, -0.30) > 0.0
+    assert mark_sdf(small, -0.52, -0.30) < 0.0
+    assert mark_sdf(small, -0.75, 0.5) < 0.0
+}
+
+test "renders are deterministic straight RGBA8 buffers" {
+    let a = render_rgba(16)
+    let b = render_rgba(16)
+    assert a.len() == 16 * 16 * 4
+    assert std.bytes.eq(a, b)
+    let c = render_rgba(64)
+    assert c.len() == 64 * 64 * 4
+    // Fully transparent pixels carry zeroed colour, not stale RGB.
+    for i in 0..64u64 {
+        let p = rgba_at(c, 64, i.to_u32(), 0)
+        assert p.0 == 0 && p.1 == 0 && p.2 == 0 && p.3 == 0
+    }
+}
+
+test "outer 10% margin stays transparent and the tile edge is anti-aliased" {
+    let sizes: [u32; 4] = [16, 32, 64, 128]
+    for size in sizes {
+        let px = render_rgba(size)
+        let margin: u32 = size / 10
+        let partial: u64 = 0
+        for y in 0..size {
+            for x in 0..size {
+                let p = rgba_at(px, size, x, y)
+                let outside = x < margin || x >= size - margin ||
+                    y < margin || y >= size - margin
+                if outside {
+                    assert p.3 == 0
+                }
+                if p.3 > 0 && p.3 < 255 {
+                    partial += 1
+                }
+            }
+        }
+        // Squircle corners sit inside the 10% box; their corner pixels stay clear.
+        let corner = rgba_at(px, size, margin, margin)
+        assert corner.3 == 0
+        // The tile is opaque at its top-centre and the edges have soft coverage.
+        let top = rgba_at(px, size, size / 2, margin + 1)
+        assert top.3 == 255
+        let center = rgba_at(px, size, size / 2, size / 2)
+        assert center.3 == 255
+        assert partial > 0
+    }
+}
+
+test "charcoal tile has a top sheen and quiet lower vignette" {
+    let size: u32 = 128
+    let px = render_rgba(size)
+    // Upper-left and lower-right background points, clear of the mark.
+    let tl = rgba_at(px, size, 32, 32)
+    let br = rgba_at(px, size, 96, 96)
+    assert tl.3 == 255 && br.3 == 255
+    assert luma(tl) < 0.30
+    assert luma(br) < 0.18
+    assert luma(tl) > luma(br) + 0.04
+    assert spread(tl) <= 16
+    assert spread(br) <= 24
+
+    // Inner rim highlight: the first full row under the top edge is brighter
+    // than the quieter charcoal just below it.
+    let rim = rgba_at(px, size, 64, 13)
+    let below = rgba_at(px, size, 64, 40)
+    assert rim.3 == 255 && below.3 == 255
+    assert luma(rim) > luma(below) + 0.02
+}
+
+test "mark runs from vivid coral to deep crimson" {
+    let size: u32 = 128
+    let px = render_rgba(size)
+    let top = rgba_at(px, size, 64, 50)
+    let bottom = rgba_at(px, size, 53, 79)
+    // Vivid coral/red in the upper body.
+    assert top.0 >= 240
+    assert top.1 >= 55 && top.1 <= 120
+    assert top.2 >= 40 && top.2 <= 110
+    assert top.0 > top.1 + 120
+    // Darker crimson in the lower body.
+    assert bottom.0 >= 150 && bottom.0 <= 245
+    assert bottom.1 < 60
+    assert bottom.2 < 80
+    assert bottom.0 > bottom.1 + 120
+    // The gradient darkens and leaves coral behind as it descends.
+    assert luma(top) > luma(bottom) + 0.08
+    assert top.1 > bottom.1 + 30
+}
+
+test "PNG encoding round-trips the rendered raster" {
+    let rgba = render_rgba(32)
+    let png = image.png_encode(image.Image { w: 32, h: 32, pixels: rgba.clone() })?
+    assert png.len() > 100
+    let decoded = image.decode(png, image.Caps.default())?
+    assert decoded.w == 32 && decoded.h == 32
+    assert std.bytes.eq(decoded.pixels, rgba)
+    let header = image.inspect(png, image.Caps.default())?
+    assert header.format is .Png
+    assert header.w == 32 && header.h == 32
+    assert header.has_alpha
+}
+
+test "16 px render is a clear red play silhouette" {
+    let px = render_rgba(16)
+    let reds: u64 = 0
+    let min_x: u32 = 16
+    let max_x: u32 = 0
+    let min_y: u32 = 16
+    let max_y: u32 = 0
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let p = rgba_at(px, 16, x, y)
+            if p.3 >= 250 && p.0 >= 150 && p.0 > p.1 + 70 && p.0 > p.2 + 70 {
+                reds += 1
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+        }
+    }
+    assert reds >= 20
+    assert max_x - min_x >= 6
+    assert max_y - min_y >= 7
+    assert min_x <= 4
+    assert max_x >= 11
+    // The mark sits comfortably inside the 12.8 px tile, not against its edge.
+    assert min_y >= 3 && max_y <= 12
+}

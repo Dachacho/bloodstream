@@ -1,0 +1,247 @@
+namespace app
+
+const child_buffer_limit: u64 = 8 * 1024 * 1024
+
+/// A directly spawned child process with a nonblocking UTF-8 stdout reader.
+/// All fields have defaults so `Child {}` is a safe inert value.
+/// Consume the value with `close_child` even after stopping or draining it.
+pub linear struct Child {
+    io: std.Option<std.sys.IoChild> = std.Option.None
+    pid: u32 = 0
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    failed: bool = false
+    stopped: bool = false
+    running: bool = false
+    exited: bool = false
+    eof: bool = false
+    done: bool = false
+    exit_code: i32 = -1
+    signal: i32 = 0
+}
+
+priv fn utf8_safe_len(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0 { return 0 }
+    let i = n
+    let cont: u64 = 0
+    while i > 0 && cont < 3 && (bytes[i - 1] & 192) == 128 {
+        i -= 1
+        cont += 1
+    }
+    if i == 0 { return n }
+    let lead = bytes[i - 1]
+    let need: u64 = if lead >= 240 && lead <= 247 {
+        4
+    } else if lead >= 224 && lead <= 239 {
+        3
+    } else if lead >= 194 && lead <= 223 {
+        2
+    } else {
+        return n
+    }
+    let available = n - (i - 1)
+    if available < need { i - 1 } else { n }
+}
+
+priv fn apply_exit(mut child: Child, exit: std.sys.Exit) {
+    child.exited = true
+    child.running = false
+    match exit {
+        .Code { code } => {
+            child.exit_code = code.to_i32()
+            if code != 0 && !child.stopped { child.failed = true }
+        }
+        .Signal { number } => {
+            child.signal = number.to_i32()
+            if !child.stopped { child.failed = true }
+        }
+        .Unknown => {
+            if !child.stopped { child.failed = true }
+        }
+    }
+}
+
+priv fn try_spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> std.Option<std.sys.IoChild> needs { std.sys.Process } {
+    let io = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { .. } => return std.Option.None
+    }
+    return std.Option.Some(io)
+}
+
+priv fn put_io(mut child: Child, move io: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut child.io, std.Option.Some(io))
+    match old {
+        .Some(prev) => { std.sys.IoChild.abort(move prev) }
+        .None => {}
+    }
+}
+
+/// Spawns `exe` directly (never through a shell) with `args` after argv[0].
+/// Empty args passes no arguments; an empty string argument is preserved.
+pub fn start_child(exe: str, args: Vec<str>) -> Child needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    for arg in args {
+        if arg.contains("\0") { return Child { failed: true, eof: true, done: true } }
+        std.sys.arg(mut cmd, arg)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let spawned = try_spawn_io(cmd, options)
+    let .Some(io) = spawned else {
+        return Child { failed: true, eof: true, done: true }
+    }
+    let pid = std.sys.IoChild.pid(io)
+    return Child { io: std.Option.Some(io), pid: pid, running: true }
+}
+
+/// Nonblocking read of stdout. Returns newly completed `\n`-terminated lines,
+/// retaining partial line/UTF-8 bytes for the next call. At EOF, flushes a
+/// trailing line without a newline (JSON helpers), dropping only an incomplete
+/// trailing UTF-8 codepoint. Buffers up to 8 MiB without a newline.
+pub fn read_child(mut child: Child) -> str needs { std.sys.Process } {
+    let slot = std.mem.take(mut child.io)
+    match slot {
+        .None => {}
+        .Some(io) => {
+            let abort_io = false
+            if !child.eof && !child.stopped {
+                loop {
+                    let got: u64 = 0
+                    let timed_out = false
+                    let errored = false
+                    try {
+                        got = std.sys.IoChild.read_stdout_within(mut io, mut child.pending, 0)?
+                    } catch {
+                        std.sys.IoError { kind: .TimedOut, .. } => { timed_out = true }
+                        std.sys.IoError { .. } => { errored = true }
+                    }
+                    if errored {
+                        child.failed = true
+                        child.eof = true
+                        abort_io = true
+                        break
+                    }
+                    if timed_out { break }
+                    if got == 0 {
+                        child.eof = true
+                        break
+                    }
+                    if child.pending.len() > child_buffer_limit {
+                        child.failed = true
+                        child.pending.clear()
+                        child.eof = true
+                        abort_io = true
+                        break
+                    }
+                }
+            }
+
+            if !abort_io && !child.exited {
+                let wait_failed = false
+                let waited: std.Option<std.sys.Exit> = std.Option.None
+                try {
+                    waited = std.sys.IoChild.try_wait(mut io)?
+                } catch {
+                    std.sys.IoError { .. } => { wait_failed = true }
+                }
+                if wait_failed {
+                    child.failed = true
+                    abort_io = true
+                } else if waited is .Some(exit) {
+                    apply_exit(mut child, exit)
+                }
+            }
+
+            if abort_io {
+                std.sys.IoChild.abort(move io)
+                child.running = false
+                child.exited = true
+                child.eof = true
+                child.done = true
+            } else if child.exited && child.eof {
+                let close_failed = false
+                let final_exit: std.Option<std.sys.Exit> = std.Option.None
+                try {
+                    final_exit = std.Option.Some(std.sys.IoChild.close_exit(move io)?)
+                } catch {
+                    std.sys.IoError { .. } => { close_failed = true }
+                }
+                child.running = false
+                child.done = true
+                if final_exit is .Some(exit) {
+                    apply_exit(mut child, exit)
+                }
+                if close_failed && !child.stopped { child.failed = true }
+            } else {
+                put_io(mut child, move io)
+            }
+        }
+    }
+
+    if child.pending.is_empty() { return "" }
+    if child.eof {
+        let raw = child.pending.view_of()
+        let safe = utf8_safe_len(raw)
+        let text = if safe == 0 { "" } else { std.text.from_utf8_lossy(raw[0..safe]) }
+        child.pending.clear()
+        return text
+    }
+    let raw = child.pending.view_of()
+    let found = std.bytes.rfind_byte(raw, 10)
+    if found is .Some(index) {
+        let cut = index + 1
+        let text = std.text.from_utf8_lossy(raw[0..cut])
+        child.pending.consume(cut)
+        return text
+    }
+    return ""
+}
+
+/// True until the child is stopped or its stdout has reached EOF, its exit
+/// status has been reaped, and the child handle has been released. A short-
+/// lived child therefore stays "running" until `read_child` drains it.
+pub fn child_running(child: Child) -> bool {
+    if child.pid == 0 || child.stopped || child.done { return false }
+    return true
+}
+
+/// Immediately terminates the child's process group, closes pipes and reaps.
+pub fn stop_child(mut child: Child) needs { std.sys.Process } {
+    let slot = std.mem.take(mut child.io)
+    match slot {
+        .None => {}
+        .Some(io) => {
+            std.sys.IoChild.abort(move io)
+        }
+    }
+    child.stopped = true
+    child.running = false
+    child.exited = true
+    child.eof = true
+    child.done = true
+}
+
+/// True when spawning failed, reading/overflow failed, or `read_child` observed
+/// an abnormal exit (nonzero code or signal, unless stopped intentionally).
+pub fn child_failed(child: Child) -> bool {
+    return child.failed
+}
+
+/// Consumes a linear `Child`: stops it if still active, then releases the value.
+pub fn close_child(move child: Child) needs { std.sys.Process } {
+    let Child { io, pid: _, pending: _, failed: _, stopped: _, running: _, exited: _, eof: _, done: _, exit_code: _, signal: _ } = move child
+    match io {
+        .None => {}
+        .Some(handle) => {
+            std.sys.IoChild.abort(move handle)
+        }
+    }
+}

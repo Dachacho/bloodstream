@@ -1,0 +1,268 @@
+namespace addons
+
+priv fn test_json(text: str) -> std.json.Value {
+    std.json.decode_value_bytes(std.bytes.of_str(text), 16) ?? std.json.Value.Null
+}
+
+test "URL normalization supports HTTPS, localhost, stremio and manifest default" {
+    assert normalize_url("stremio://v3-cinemeta.strem.io/manifest.json", true)? == "https://v3-cinemeta.strem.io/manifest.json"
+    assert normalize_url("stremio://127.0.0.1:8080/manifest.json", true)? == "http://127.0.0.1:8080/manifest.json"
+    assert normalize_url("stremio://localhost:9000/addon", true)? == "http://localhost:9000/addon"
+    assert normalize_url("https://example.com", true)? == "https://example.com/manifest.json"
+    assert normalize_url("http://localhost:1234/addon/", true)? == "http://localhost:1234/addon/manifest.json"
+    assert normalize_url("https://example.com/a/manifest.json?token=x#frag", true)? == "https://example.com/a/manifest.json?token=x"
+    let remote: Result<str, AddonError> = try { .Ok(normalize_url("http://example.com/manifest.json", true)?) } catch { _ => .Err(AddonError.Unsupported) }
+    assert remote is .Err(AddonError.Unsupported)
+    let invalid: Result<str, AddonError> = try { .Ok(normalize_url("stremio://", true)?) } catch { _ => .Err(AddonError.InvalidUrl) }
+    assert invalid is .Err(AddonError.InvalidUrl)
+}
+
+test "endpoint URL preserves path prefix and query token" {
+    let u = endpoint_url("https://host.example/config/tok/manifest.json?k=v", "catalog", "movie", "top", "search=a%20b")
+    assert u == "https://host.example/config/tok/catalog/movie/top/search=a%20b.json?k=v"
+    let m = endpoint_url("http://127.0.0.1:9/manifest.json", "meta", "series", "tt1:2:3", "")
+    assert m == "http://127.0.0.1:9/meta/series/tt1:2:3.json"
+}
+
+test "manifest parsing reads resources, types, prefixes and catalog search" {
+    let text = "{\"id\":\"test.addon\",\"name\":\"Test\",\"description\":\"Desc\",\"resources\":[\"catalog\",{\"name\":\"meta\"},\"stream\"],\"types\":[\"movie\",\"series\"],\"idPrefixes\":[\"tt\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\",\"extra\":[{\"name\":\"search\"}]},{\"type\":\"series\",\"id\":\"year\",\"extra\":[{\"name\":\"genre\",\"isRequired\":true}]}]}"
+    let m = parse_manifest(text) ?? default_cinemeta().manifest
+    assert m.id == "test.addon"
+    assert m.name == "Test"
+    assert m.description == "Desc"
+    assert m.resources.len() == 3
+    assert m.resources.contains("meta")
+    assert m.types.contains("series")
+    assert m.id_prefixes.contains("tt")
+    assert m.catalogs.len() == 2
+    assert m.catalogs[0].supports_search
+    assert !m.catalogs[0].requires_extra
+    assert m.catalogs[1].requires_extra
+    assert select_catalog(m, "movie", true) is .Some(c) && c.id == "top"
+    assert supports_resource(m, "stream", "movie", "tt123")
+    assert !supports_resource(m, "stream", "movie", "abc")
+    assert parse_manifest("{\"id\":\"x\",\"name\":\"y\"}") is .None
+}
+
+test "catalog metas normalize strings and filter unsupported types" {
+    let doc = test_json("{\"id\":\"tt1\",\"type\":\"movie\",\"name\":\"Film\",\"poster\":\"p\",\"description\":\"d\",\"releaseInfo\":\"1999-03-31\"}")
+    let item = normalize_catalog_meta(doc, "movie", "tag") ?? Item {}
+    assert item.key == "tag:movie:tt1"
+    assert item.title == "Film"
+    assert item.r#type == "movie"
+    assert item.id == "tt1"
+    assert item.poster == "p"
+    assert item.description == "d"
+    assert item.year == "1999"
+    let tv = test_json("{\"id\":\"x\",\"type\":\"tv\",\"name\":\"TV\"}")
+    assert normalize_catalog_meta(tv, "movie", "tag") is .None
+}
+
+test "movie details and series episodes normalize" {
+    let meta = test_json("{\"id\":\"tt1\",\"name\":\"Film\",\"poster\":\"p1\",\"background\":\"p2\",\"overview\":\"ov\",\"year\":\"2000\"}")
+    let movie = normalize_movie_details(meta, "fallback", "tag")
+    assert movie.key == "tag:movie:tt1"
+    assert movie.title == "Film"
+    assert movie.poster == "p1"
+    assert movie.description == "ov"
+    assert movie.year == "2000"
+    let series = test_json("{\"name\":\"Show\",\"poster\":\"sp\",\"description\":\"sd\",\"year\":\"2008\"}")
+    let video = test_json("{\"id\":\"tt2:1:1\",\"title\":\"Pilot\",\"overview\":\"first\",\"released\":\"2008-01-20T00:00:00Z\",\"thumbnail\":\"tp\"}")
+    let ep = normalize_episode(video, series, "tag") ?? Item {}
+    assert ep.key == "tag:series:tt2:1:1"
+    assert ep.title == "Pilot"
+    assert ep.r#type == "series"
+    assert ep.poster == "tp"
+    assert ep.description == "first"
+    assert ep.year == "2008"
+}
+
+test "calendar parses episode dates and titles" {
+    let meta = test_json("{\"name\":\"Show\",\"poster\":\"sp\",\"description\":\"sd\",\"year\":\"2008\"}")
+    let min_day = std.time.days_from_civil(std.time.parse_date("2024-01-01")?) - 14i64
+    let video = test_json("{\"id\":\"tt2:1:2\",\"season\":1,\"episode\":2,\"title\":\"Pilot\",\"overview\":\"first\",\"released\":\"2024-01-20T00:00:00Z\",\"thumbnail\":\"tp\"}")
+    let row = calendar_row(video, meta, "Show", "fallback", "tag", min_day, 0u64) ?? CalendarRow { item: Item {}, day: 0i64, seq: 0u64 }
+    assert row.item.year == "2024-01-20"
+    assert row.item.title.contains("Show")
+    assert row.item.title.contains("S1 E2")
+    assert row.item.title.contains("Pilot")
+    assert row.item.key == "tag:series:tt2:1:2"
+    assert row.item.id == "tt2:1:2"
+    assert row.item.r#type == "series"
+    assert row.item.poster == "tp"
+    assert row.item.description == "first"
+
+    let air = test_json("{\"id\":\"tt2:1:3\",\"season\":1,\"episode\":3,\"title\":\"Air\",\"airDate\":\"2024-02-01\"}")
+    let air_row = calendar_row(air, meta, "Show", "fallback", "tag", min_day, 1u64) ?? CalendarRow { item: Item {}, day: 0i64, seq: 0u64 }
+    assert air_row.item.year == "2024-02-01"
+    assert air_row.item.poster == "sp"
+
+    let old = test_json("{\"id\":\"tt2:1:4\",\"season\":1,\"episode\":4,\"title\":\"Old\",\"released\":\"2023-12-01T00:00:00Z\"}")
+    assert calendar_row(old, meta, "Show", "fallback", "tag", min_day, 2u64) is .None
+    let undated = test_json("{\"id\":\"tt2:1:5\",\"season\":1,\"episode\":5,\"title\":\"No Date\"}")
+    assert calendar_row(undated, meta, "Show", "fallback", "tag", min_day, 3u64) is .None
+    assert parse_iso_date("not-a-date") is .None
+    assert parse_iso_date("2024-02-30") is .None
+    assert parse_iso_date("2024-02-01T12:00:00Z") is .Some(_)
+}
+
+test "stream normalization handles direct URLs, magnets, infoHash sources and ranking" {
+    let direct_v = test_json("{\"name\":\"Direct 1080p\",\"title\":\"file\",\"url\":\"https://cdn.example/v.mp4\"}")
+    let direct = normalize_stream(direct_v, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert direct.item.source == "https://cdn.example/v.mp4"
+    assert direct.item.title == "Direct 1080p"
+    assert direct.item.description == "file"
+    assert direct.item.index == -1
+    assert direct.identity.starts_with("direct")
+
+    let magnet_v = test_json("{\"name\":\"Magnet 720p\",\"title\":\"m\",\"url\":\"magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Film&tr=udp%3A%2F%2Ftracker.one%3A80%2Fannounce\",\"fileIdx\":0}")
+    let magnet = normalize_stream(magnet_v, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert magnet.item.source.starts_with("magnet:?xt=urn:btih:0123456789ABCDEF")
+    assert magnet.item.index == 0
+    assert magnet.identity == "torrent\n0123456789abcdef0123456789abcdef01234567\n0"
+
+    let hash_v = test_json("{\"name\":\"Torrent 4k\",\"infoHash\":\"ABCDEF0123456789ABCDEF0123456789ABCDEF01\",\"fileIdx\":2,\"sources\":[\"udp://tracker.two:80/announce\",\"udp://tracker.two:80/announce\"]}")
+    let torrent = normalize_stream(hash_v, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert torrent.item.source == "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&tr=udp%3A%2F%2Ftracker.two%3A80%2Fannounce"
+    assert torrent.item.index == 2
+    assert torrent.score > direct.score
+    assert direct.score > (normalize_stream(test_json("{\"name\":\"480p\",\"url\":\"https://cdn.example/sd.mp4\"}"), "tag") ?? direct).score
+    assert normalize_stream(test_json("{\"name\":\"Bad\",\"url\":\"ftp://bad/x\"}"), "tag") is .None
+    assert normalize_infohash("0123456789abcdef0123456789abcdef01234567") is .Some(h) && h == "0123456789abcdef0123456789abcdef01234567"
+    assert normalize_infohash("not-a-hash") is .None
+    assert normalize_infohash("AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH") is .Some(h) && h == "0123456789abcdef0123456789abcdef01234567"
+}
+
+test "magnet parsing decodes trackers and rejects missing hash" {
+    let m = parse_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Name&tr=udp%3A%2F%2Fa%3A80%2Fannounce&tr=udp%3A%2F%2Fa%3A80%2Fannounce") ?? Magnet { info_hash: "", trackers: [], display_name: "" }
+    assert m.info_hash == "0123456789abcdef0123456789abcdef01234567"
+    assert m.display_name == "Name"
+    assert m.trackers.len() == 1
+    assert m.trackers[0] == "udp://a:80/announce"
+    assert parse_magnet("magnet:?dn=NoHash") is .None
+}
+
+test "subtitle URLs require clean HTTPS and subtitle titles include provider" {
+    assert validate_subtitle_url("https://subs.example/en.vtt?token=1") is .Some(_)
+    assert validate_subtitle_url("HTTPS://subs.example/en.vtt") is .Some(_)
+    assert validate_subtitle_url("http://subs.example/en.vtt") is .None
+    assert validate_subtitle_url("ftp://subs.example/en.vtt") is .None
+    assert validate_subtitle_url("javascript:alert(1)") is .None
+    assert validate_subtitle_url("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567") is .None
+    assert validate_subtitle_url("https://") is .None
+    assert validate_subtitle_url("https:///en.vtt") is .None
+    assert validate_subtitle_url("https://subs.example/en vtt.srt") is .None
+    assert validate_subtitle_url("https://user:pass@subs.example/en.vtt") is .None
+    assert validate_subtitle_url("https://localhost/en.vtt") is .None
+    assert validate_subtitle_url("https://127.0.0.1/en.vtt") is .None
+    assert validate_subtitle_url("https://0.0.0.0/en.vtt") is .None
+    let newline_url = std.text.join(["https://subs.example/en.vtt", "extra"], "\n")
+    assert validate_subtitle_url(newline_url) is .None
+    let newline_label = std.text.join(["English", "extra"], "\n")
+    assert clean_subtitle_text(newline_label) is .None
+
+    let raw = test_json("{\"lang\":\"eng\",\"name\":\"English\",\"url\":\"https://subs.example/en.vtt\"}")
+    let item = normalize_subtitle(raw, "tag", "OpenSubtitles") ?? Item {}
+    assert item.title.contains("eng")
+    assert item.title.contains("English")
+    assert item.title.contains("OpenSubtitles")
+    assert item.source == "https://subs.example/en.vtt"
+    assert item.key.starts_with("subtitle-")
+    assert normalize_subtitle(test_json("{\"lang\":\"eng\",\"url\":\"http://subs.example/en.vtt\"}"), "tag", "P") is .None
+    assert normalize_subtitle(test_json("{\"lang\":\"eng\",\"url\":\"https://subs.example/en.vtt\\nextra\"}"), "tag", "P") is .None
+    assert normalize_subtitle(test_json("{\"lang\":5,\"url\":\"https://subs.example/en.vtt\"}"), "tag", "P") is .None
+    assert normalize_subtitle(test_json("{\"lang\":\"eng\",\"name\":[],\"url\":\"https://subs.example/en.vtt\"}"), "tag", "P") is .None
+    assert normalize_subtitle(test_json("{\"lang\":\"eng\"}"), "tag", "P") is .None
+    assert normalize_subtitle(test_json("{\"lang\":\"eng\",\"url\":123}"), "tag", "P") is .None
+    assert normalize_subtitle(test_json("not-an-object"), "tag", "P") is .None
+}
+
+test "subtitle response parsing filters malformed, deduplicates and caps" {
+    let body = "{\"subtitles\":[\"bad\",{\"url\":\"https://subs.example/missing.vtt\"},{\"lang\":\"eng\",\"name\":\"English\",\"url\":\"https://subs.example/en.vtt\"},{\"lang\":\"eng\",\"name\":\"English\",\"url\":\"https://subs.example/en.vtt\"},{\"lang\":\"spa\",\"name\":\"Spanish\",\"url\":\"http://subs.example/es.vtt\"},{\"lang\":\"fra\",\"url\":\"https://subs.example/fr.vtt\"}]}"
+    let parsed = subtitles_from_body(body, "tag", "Provider") ?? []
+    assert parsed.len() == 2
+    assert parsed[0].source == "https://subs.example/en.vtt"
+    assert parsed[0].title.contains("Provider")
+    assert parsed[1].source == "https://subs.example/fr.vtt"
+    assert parsed[1].title.contains("Provider")
+    assert subtitles_from_body("{broken", "tag", "Provider") is .None
+    assert subtitles_from_body("{}", "tag", "Provider") is .None
+    assert subtitles_from_body("{\"subtitles\":{}}", "tag", "Provider") is .None
+
+    let many = Vec.new<str>()
+    many.push("{\"subtitles\":[")
+    for i in 0..(MAX_SUBTITLES + 5u64) {
+        if i > 0u64 { many.push(",") }
+        many.push("{\"lang\":\"eng\",\"name\":\"English\",\"url\":\"https://subs.example/${i}.vtt\"}")
+    }
+    many.push("]}")
+    let capped = subtitles_from_body(std.text.join(many, ""), "tag", "Provider") ?? []
+    assert capped.len() == MAX_SUBTITLES
+}
+
+test "subtitle manifest resource matching uses types and prefixes" {
+    let text = "{\"id\":\"subs.addon\",\"name\":\"Subs\",\"resources\":[{\"name\":\"subtitles\"}],\"types\":[\"movie\"],\"idPrefixes\":[\"tt\"]}"
+    let m = parse_manifest(text) ?? default_cinemeta().manifest
+    assert m.resources.contains("subtitles")
+    assert supports_resource(m, "subtitles", "movie", "tt123")
+    assert !supports_resource(m, "subtitles", "series", "tt123")
+    assert !supports_resource(m, "subtitles", "movie", "abc123")
+    assert !supports_resource(m, "stream", "movie", "tt123")
+}
+
+test "Item JSON always includes every field" {
+    let encoded = std.json.encode(Item { key: "k", r#type: "movie" })
+    assert encoded.contains("\"key\":\"k\"")
+    assert encoded.contains("\"type\":\"movie\"")
+    assert encoded.contains("\"title\":\"\"")
+    assert encoded.contains("\"source\":\"\"")
+    assert encoded.contains("\"index\":-1")
+    assert encoded.contains("\"url\":\"\"")
+}
+
+test "persistence and actions work offline with installed manifests" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs_addons_tests")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let manifest_text = "{\"id\":\"offline\",\"name\":\"Offline\",\"description\":\"Saved\",\"resources\":[\"catalog\",\"meta\"],\"types\":[\"movie\",\"series\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\",\"extra\":[{\"name\":\"search\"}]}]}"
+        let m = parse_manifest(manifest_text) ?? default_cinemeta().manifest
+        let addons = Vec.new<Addon>()
+        addons.push(Addon { url: "https://offline.example/manifest.json", manifest: m })
+        save_addons(dir, addons)?
+        let rows = execute(dir, "installed", "", "").ok() ?? []
+        assert rows.len() == 1
+        assert rows[0].title == "Offline"
+        assert rows[0].description == "Saved"
+        assert rows[0].url == "https://offline.example/manifest.json"
+        assert rows[0].r#type == ""
+        let streams = execute(dir, "streams", "movie", "tt1").ok() ?? []
+        assert streams.len() == 0
+        let subtitles = execute(dir, "subtitles", "movie", "tt1").ok() ?? []
+        assert subtitles.len() == 0
+        let bad_subtitle_type = execute(dir, "subtitles", "tv", "tt1")
+        assert bad_subtitle_type is .Err(AddonError.InvalidInput)
+        let bad_subtitle_id = execute(dir, "subtitles", "movie", "  ")
+        assert bad_subtitle_id is .Err(AddonError.InvalidInput)
+        let bad_type = execute(dir, "catalog", "tv", "")
+        assert bad_type is .Err(AddonError.InvalidInput)
+        let bad_action = execute(dir, "unknown", "", "")
+        assert bad_action is .Err(AddonError.Usage)
+        let empty_calendar = execute(dir, "calendar", "[]", "").ok() ?? []
+        assert empty_calendar.len() == 0
+        let movies_only_items = Vec.new<Item>()
+        movies_only_items.push(Item { r#type: "movie", id: "tt1" })
+        let movies_only = std.json.encode(movies_only_items)
+        let movie_calendar = execute(dir, "calendar", movies_only, "").ok() ?? []
+        assert movie_calendar.len() == 0
+        let bad_calendar = execute(dir, "calendar", "{broken", "")
+        assert bad_calendar is .Err(AddonError.InvalidInput)
+        let removed = execute(dir, "remove", "https://offline.example/manifest.json", "").ok() ?? []
+        assert removed.len() == 0
+        let stored = std.sys.Fs.read_text(store_path(dir)) ?? ""
+        assert stored == "[]"
+        std.sys.write_text(store_path(dir), "{broken")?
+        let empty = execute(dir, "installed", "", "").ok() ?? []
+        assert empty.len() == 0
+    }
+}

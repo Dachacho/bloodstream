@@ -1,0 +1,46 @@
+namespace app
+
+// The Makefile runs this in an isolated HOME with a local trackerless torrent.
+pub fn smoke(mut rt: Runtime, path: str) -> u8 needs { Services, std.sys.Clock } {
+    let sh = ui.Window.open(1170.0, 780.0, "Bloodstream", .Dark, .Headless { scale: .Scale1x })
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    rt.headless = true
+    let s = State {}
+    let item = direct(path)
+    if !library_remove(rt.db, item.key) { return 9 }
+    if !library_save(rt.db, item.key, item.title, std.json.encode(item), 1, 4, false) { return 9 }
+    navigate(mut s, mut rt, mut sh, "continue")
+    if s.cards.is_empty() || s.cards[0].percent != 25 { return 10 }
+    act(mut s, mut rt, mut sh, .Save(0))
+    act(mut s, mut rt, mut sh, .Select(0))
+    if !s.playing || rt.session.position != 1 { return 11 }
+    let timer = std.time.Timer.start()
+    while s.playing && timer.elapsed_ms() < 15000 {
+        let _ = updates(mut s, mut rt, mut sh)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if !rt.session.finished || rt.session.stats.is_empty() || !s.cards.is_empty() { return 12 }
+    navigate(mut s, mut rt, mut sh, "history")
+    if s.cards.is_empty() || !s.cards[0].saved || s.cards[0].caption != "Watched" { return 13 }
+    act(mut s, mut rt, mut sh, .Remove(0))
+    if !s.cards.is_empty() { return 14 }
+    0
+}
+
+// Exercise the real Metal renderer without opening a desktop window.
+pub fn preview() -> u8 needs { ui.WindowHost } {
+        let sh = ui.Window.open(1170.0, 780.0, "Bloodstream", .Dark, .Headless { scale: .Scale1x })
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(512, 1170.0, 780.0)
+        scene.prefer(.Instant)
+        let s = State {}
+        for i in 0..15u64 {
+            s.page.items.push(Item { title: "Local film ${i+1}", year: "2026" })
+            s.cards.push(Card { saved: i == 1, caption: "2026" })
+        }
+        let kind = scene.step_host_with(s, mut sh, draw)
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        if sh.screenshot("build/preview.png") { 0 } else { 3 }
+}

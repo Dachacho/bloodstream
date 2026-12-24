@@ -1,0 +1,16 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    toolchain: "0.0.19"
+    entry: "app.main"
+    ffi: Ffi { symbols: ["umask"] }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "sql"], caps: [.Clock] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

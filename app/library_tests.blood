@@ -1,0 +1,205 @@
+namespace app
+
+priv fn assert_keys(items: Vec<Record>, expected: [str]) {
+    assert items.len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert items[i].key == expected[i]
+    }
+}
+
+priv fn require_record(path: str, key: str) -> Record needs { std.sys.Fs } {
+    match library_get(path, key) {
+        .Some(record) => record,
+        .None => Record {
+            key: "",
+            title: "",
+            data: "",
+            position: 0u64,
+            duration: 0u64,
+            favorite: false,
+            finished: false,
+        },
+    }
+}
+
+test "save, metadata, get and list kinds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library-basic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        assert library_init(path)
+
+        assert library_get(path, "missing").is_none()
+        assert library_list(path, "history", "").len() == 0u64
+        assert library_list(path, "continue", "").len() == 0u64
+        assert library_list(path, "favorites", "").len() == 0u64
+        assert library_list(path, "all", "").len() == 0u64
+        assert library_list(path, "bogus", "").len() == 0u64
+
+        let metadata = "{\"source\":\"local\",\"poster\":\"/posters/p1.jpg\",\"nested\":{\"year\":2020}}"
+        library_save(path, "movie-1", "Arrival", metadata, 42u64, 6960u64, false)
+
+        let found = require_record(path, "movie-1")
+        assert found.key == "movie-1"
+        assert found.title == "Arrival"
+        assert found.data == metadata
+        assert found.position == 42u64
+        assert found.duration == 6960u64
+        assert found.favorite == false
+        assert found.finished == false
+        assert_keys(library_list(path, "history", ""), ["movie-1"])
+        assert_keys(library_list(path, "continue", ""), ["movie-1"])
+        assert library_list(path, "favorites", "").len() == 0u64
+        assert_keys(library_list(path, "all", ""), ["movie-1"])
+    }
+}
+
+test "progress and favorites are independent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library-independent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        assert library_init(path)
+
+        let metadata = "{\"source\":\"local\"}"
+        library_save(path, "movie-1", "Arrival", metadata, 40u64, 100u64, false)
+
+        // Favoriting an existing item must not overwrite its title, metadata or progress.
+        library_toggle(path, "movie-1", "Changed Title", "{}")
+        let favorited = require_record(path, "movie-1")
+        assert favorited.favorite == true
+        assert favorited.title == "Arrival"
+        assert favorited.data == metadata
+        assert favorited.position == 40u64
+        assert favorited.finished == false
+
+        // Saving progress preserves the favorite flag.
+        library_save(path, "movie-1", "Arrival", metadata, 80u64, 100u64, true)
+        let finished = require_record(path, "movie-1")
+        assert finished.favorite == true
+        assert finished.position == 80u64
+        assert finished.finished == true
+        assert_keys(library_list(path, "history", ""), ["movie-1"])
+        assert library_list(path, "continue", "").len() == 0u64
+        assert_keys(library_list(path, "favorites", ""), ["movie-1"])
+
+        // Toggling off preserves finished progress and metadata.
+        library_toggle(path, "movie-1", "Arrival", metadata)
+        let unfavorited = require_record(path, "movie-1")
+        assert unfavorited.favorite == false
+        assert unfavorited.finished == true
+        assert unfavorited.position == 80u64
+        assert unfavorited.data == metadata
+        assert library_list(path, "favorites", "").len() == 0u64
+    }
+}
+
+test "history ordering, continue, favorites and literal query filtering" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library-order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        assert library_init(path)
+
+        library_save(path, "movie-1", "Arrival", "{}", 100u64, 200u64, true)
+        library_save(path, "movie-2", "Solaris", "{}", 10u64, 500u64, false)
+        library_save(path, "episode-3", "Episode Three", "{}", 1u64, 50u64, false)
+        library_save(path, "movie-1", "Arrival", "{}", 101u64, 200u64, true)
+
+        assert_keys(library_list(path, "history", ""), ["movie-1", "episode-3", "movie-2"])
+        assert_keys(library_list(path, "continue", ""), ["episode-3", "movie-2"])
+
+        library_toggle(path, "movie-2", "Solaris", "{}")
+        assert_keys(library_list(path, "favorites", ""), ["movie-2"])
+        assert_keys(library_list(path, "history", "solar"), ["movie-2"])
+        assert library_list(path, "history", "SOLAR").len() == 1u64
+        assert_keys(library_list(path, "history", "MOVIE-1"), ["movie-1"])
+        assert_keys(library_list(path, "continue", "EPISODE"), ["episode-3"])
+        assert_keys(library_list(path, "favorites", "solar"), ["movie-2"])
+        assert library_list(path, "favorites", "arrival").len() == 0u64
+        assert library_list(path, "history", "no-such-title").len() == 0u64
+        assert library_list(path, "history", "' OR '1'='1").len() == 0u64
+
+        library_save(path, "percent-item", "100% Real_Under", "{}", 3u64, 4u64, false)
+        assert_keys(library_list(path, "history", "%"), ["percent-item"])
+        assert_keys(library_list(path, "history", "_"), ["percent-item"])
+    }
+}
+
+test "favorite-only item and removal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library-fav")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        assert library_init(path)
+
+        let metadata = "{\"artist\":\"Example Artist\",\"poster\":\"poster-9\"}"
+        library_toggle(path, "album-9", "Ambient Works", metadata)
+        let album = require_record(path, "album-9")
+        assert album.favorite == true
+        assert album.position == 0u64
+        assert album.duration == 0u64
+        assert album.finished == false
+        assert album.data == metadata
+        assert library_list(path, "history", "").len() == 0u64
+        assert library_list(path, "continue", "").len() == 0u64
+        assert_keys(library_list(path, "favorites", ""), ["album-9"])
+        assert_keys(library_list(path, "all", ""), ["album-9"])
+
+        library_save(path, "album-9", "Ambient Works", metadata, 5u64, 20u64, false)
+        assert_keys(library_list(path, "history", ""), ["album-9"])
+        assert_keys(library_list(path, "continue", ""), ["album-9"])
+        assert_keys(library_list(path, "favorites", ""), ["album-9"])
+
+        library_toggle(path, "album-9", "Ignored", "{\"ignored\":true}")
+        let toggled = require_record(path, "album-9")
+        assert toggled.favorite == false
+        assert toggled.title == "Ambient Works"
+        assert toggled.data == metadata
+        assert toggled.position == 5u64
+        library_toggle(path, "album-9", "Ambient Works", metadata)
+
+        library_remove(path, "album-9")
+        assert library_get(path, "album-9").is_none()
+        assert library_list(path, "history", "").len() == 0u64
+        assert library_list(path, "favorites", "").len() == 0u64
+        assert library_list(path, "all", "").len() == 0u64
+    }
+}
+
+test "persistence, metacharacters, invalid inputs and reinit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("library-persist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.r#test.TempDir.path(tmp), "library.sqlite")
+        assert library_init(path)
+
+        let weird_key = "key' OR '1'='1"
+        let weird_title = "Title \"quoted\" -- DROP TABLE items;"
+        let weird_data = "{\"source\":\"x'); DELETE FROM items;--\",\"unicode\":\"日本語\"}"
+        library_save(path, "movie-1", "Arrival", "{\"source\":\"local\"}", 7u64, 70u64, false)
+        library_save(path, weird_key, weird_title, weird_data, 3u64, 9u64, false)
+        let weird = require_record(path, weird_key)
+        assert weird.title == weird_title
+        assert weird.data == weird_data
+        assert weird.position == 3u64
+        assert library_list(path, "history", "' OR '1'='1").len() == 1u64
+        assert require_record(path, "movie-1").title == "Arrival"
+
+        assert library_init(path)
+        assert require_record(path, "movie-1").position == 7u64
+        library_toggle(path, weird_key, weird_title, weird_data)
+        assert require_record(path, weird_key).favorite == true
+
+        library_save(path, "", "Empty key", "{}", 1u64, 2u64, false)
+        library_toggle(path, "", "Empty key", "{}")
+        library_remove(path, "")
+        assert library_get(path, "").is_none()
+        assert library_list(path, "history", "").len() == 2u64
+
+        library_remove(path, weird_key)
+        assert library_get(path, weird_key).is_none()
+        assert_keys(library_list(path, "history", ""), ["movie-1"])
+        assert require_record(path, "movie-1").data == "{\"source\":\"local\"}"
+    }
+}

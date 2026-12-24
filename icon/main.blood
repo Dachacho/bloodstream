@@ -1,0 +1,147 @@
+namespace icon
+
+// Builds the Bloodstream macOS icon: every iconset PNG is rendered in Blood,
+// then Apple's iconutil packs the bundle into Bloodstream.icns.
+
+pub const ICONSET_DIR: str = "build/Bloodstream.iconset"
+pub const ICNS_PATH: str = "Bloodstream.icns"
+priv const ICONUTIL_TIMEOUT_NS: u64 = 60_000_000_000
+
+@derive(Copy)
+pub enum BuildError {
+    Filesystem,
+    Encode,
+    Iconutil,
+}
+
+/// Writes every iconset PNG into `dir`, replacing any previous bundle there.
+pub fn write_iconset(dir: str) -> Result<u64, BuildError> needs { std.sys.Fs } {
+    if (std.sys.Fs.exists(dir) ?? false) {
+        let removed: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.remove_tree(dir)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        if removed.is_err() { return .Err(.Filesystem) }
+    }
+    let made: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    if made.is_err() { return .Err(.Filesystem) }
+
+    // ICONSET lists equal sizes next to each other (32, 256, 512), so a size
+    // rendered once is reused for its second file instead of drawn again.
+    let cached_size: u32 = 0
+    let cached_png: Vec<u8> = []
+    let count: u64 = 0
+    for entry in ICONSET {
+        let png = if entry.size == cached_size && !cached_png.is_empty() {
+            cached_png.clone()
+        } else {
+            let rgba = render_rgba(entry.size)
+            let encoded: Result<Vec<u8>, image.Error> = try {
+                let frame = image.Image { w: entry.size, h: entry.size, pixels: rgba }
+                .Ok(image.png_encode(frame)?)
+            } catch {
+                err => .Err(err)
+            }
+            match encoded {
+                .Ok(bytes) => {
+                    cached_size = entry.size
+                    cached_png = bytes.clone()
+                    bytes
+                },
+                .Err(_) => return .Err(.Encode),
+            }
+        }
+        let path = std.path.join(dir, entry.name)
+        let wrote: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write(path, png)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        if wrote.is_err() { return .Err(.Filesystem) }
+        count += 1
+    }
+    .Ok(count)
+}
+
+/// The exact `iconutil` invocation used to pack `iconset_dir` into `icns_path`.
+pub fn iconutil_command(iconset_dir: str, icns_path: str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/iconutil")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "icns")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, icns_path)
+    std.sys.arg(mut cmd, iconset_dir)
+    std.sys.timeout(mut cmd, ICONUTIL_TIMEOUT_NS)
+    cmd
+}
+
+pub fn iconutil_ok(out: std.sys.BytesOutput) -> bool {
+    if out.spawn.is_some() || out.truncated || out.timed_out { return false }
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+/// Packs an already-rendered iconset with Apple's `/usr/bin/iconutil`.
+pub fn build_icns(iconset_dir: str, icns_path: str) -> Result<(), BuildError> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = iconutil_command(iconset_dir, icns_path)
+    let ran: Result<std.sys.BytesOutput, std.sys.IoError> = try {
+        .Ok(std.sys.run_bytes(cmd, 65536)?)
+    } catch {
+        err => .Err(err)
+    }
+    match ran {
+        .Ok(out) => {
+            if iconutil_ok(out) {
+                .Ok(())
+            } else {
+                let detail = std.text.from_utf8_lossy(out.stderr)
+                std.sys.Stdio.eprintln("icon: iconutil failed: $detail")
+                .Err(.Iconutil)
+            }
+        },
+        .Err(_) => .Err(.Iconutil),
+    }
+}
+
+/// Renders the iconset into `iconset_dir` and packs it to `icns_path`.
+pub fn build(iconset_dir: str, icns_path: str) -> Result<u64, BuildError> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let count = match write_iconset(iconset_dir) {
+        .Ok(n) => n,
+        .Err(err) => return .Err(err),
+    }
+    match build_icns(iconset_dir, icns_path) {
+        .Ok(_) => .Ok(count),
+        .Err(err) => .Err(err),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let iconset_dir = if args.len() > 0 { args[0] } else { ICONSET_DIR }
+    let icns_path = if args.len() > 1 { args[1] } else { ICNS_PATH }
+    match build(iconset_dir, icns_path) {
+        .Ok(count) => {
+            let _ = std.sys.Stdio.write_out("icon: wrote $count PNGs to $iconset_dir and packed $icns_path\n") ?? ()
+            0
+        },
+        .Err(.Encode) => {
+            std.sys.Stdio.eprintln("icon: PNG encoding failed")
+            1
+        },
+        .Err(.Iconutil) => 1,
+        .Err(.Filesystem) => {
+            std.sys.Stdio.eprintln("icon: could not write iconset under $iconset_dir")
+            1
+        },
+    }
+}

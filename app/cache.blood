@@ -1,0 +1,61 @@
+namespace app
+
+/// Clears only the cached posters and torrents for the app. The cache path must end in
+/// `/Library/Caches/Bloodstream` and every directory on the way to it must be a real directory
+/// (no symlinks). Each target entry is inspected with `lstat` and removed with `remove_tree`,
+/// which unlinks symlinks and never follows them; the two directories are then recreated as
+/// real directories. Returns `true` only when both directories exist as real directories.
+pub fn clear_cache(cache: str) -> bool needs { std.sys.Fs } {
+    if !valid_cache_path(cache) { return false }
+    if !real_directory_chain(cache) { return false }
+    let ok = true
+    for name in ["Posters", "Torrents"] {
+        if !clear_one("$cache/$name") { ok = false }
+    }
+    return ok
+}
+
+priv fn valid_cache_path(cache: str) -> bool {
+    let suffix = "/Library/Caches/Bloodstream"
+    if !cache.starts_with("/") || !cache.ends_with(suffix) || cache.len() <= suffix.len() { return false }
+    if cache.ends_with("/") || cache.contains("//") { return false }
+    for part in cache.split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    return true
+}
+
+priv fn real_directory_chain(cache: str) -> bool needs { std.sys.Fs } {
+    let path = ""
+    for part in cache.split("/") {
+        if part.is_empty() { continue }
+        if path.is_empty() { path = "/$part" } else { path = "$path/$part" }
+        let st = try std.sys.Fs.lstat(path)
+        match st {
+            .Ok(meta) => { if meta.kind != .Dir { return false } }
+            .Err(_) => { return false }
+        }
+    }
+    return path == cache
+}
+
+priv fn clear_one(dir: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(dir)
+    match st {
+        .Ok(meta) => {
+            if meta.kind == .Other { return false }
+            let removed = try std.sys.Fs.remove_tree(dir)
+            if removed is .Err(_) { return false }
+        }
+        .Err(err) => {
+            if err.kind != .NotFound { return false }
+        }
+    }
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(_) { return false }
+    let after = try std.sys.Fs.lstat(dir)
+    match after {
+        .Ok(meta) => { return meta.kind == .Dir }
+        .Err(_) => { return false }
+    }
+}

@@ -1,0 +1,93 @@
+namespace app
+
+pub struct Session {
+    pub media: Item = Item {}
+    pub position: u64 = 0
+    pub duration: u64 = 0
+    pub finished: bool = false
+    pub stats: str = ""
+    pub error: str = ""
+    pub queue: Vec<Item> = []
+}
+
+priv fn seconds(value: str) -> u64 {
+    let parts = value.split(".")
+    std.num.min(31536000u64, std.num.parse_u64(parts[0]) ?? 0)
+}
+
+pub fn progress(mut session: Session, line: str) -> bool {
+    if line == "FINISHED" {
+        session.finished = true
+        return true
+    }
+    if line.starts_with("ERROR ") { session.error = line[6..line.len()].clone() }
+    if line.starts_with("STATS ") { session.stats = line[6..line.len()].clone() }
+    if line.starts_with("PROGRESS ") {
+        let values = line.split(" ")
+        if values.len() == 3 {
+            let pos = seconds(values[1])
+            let length = seconds(values[2])
+            if length > 0 { session.duration = length }
+            if pos > 0 && session.position != pos {
+                session.position = pos
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn player_args(media: Item, start: u64, path: str, subtitle: str, headless: bool) -> Vec<str> {
+    let args: Vec<str> = ["--cache", "$path/Torrents"]
+    if headless { args.push("--headless") }
+    if !media.title.trim().is_empty() && !media.title.starts_with("--") {
+        args.push("--title")
+        args.push(media.title.clone())
+    }
+    if !subtitle.is_empty() {
+        args.push("--subtitle")
+        args.push(subtitle.clone())
+    }
+    if media.index >= 0 {
+        args.push("--index")
+        args.push("${media.index}")
+    }
+    if start > 0 { args.push("--start"); args.push("$start") }
+    args.push("--")
+    args.push(media.source.clone())
+    args
+}
+
+pub fn linked(source: str) -> bool {
+    (source.starts_with("https://") || source.starts_with("http://") || source.starts_with("magnet:?"))
+        && source.len() < 32768 && !source.contains("\n") && !source.contains("\r") && !source.contains("\0")
+}
+
+pub fn direct(source: str) -> Item {
+    let parts = source.split("/")
+    let title = if source.starts_with("magnet:?") { "Magnet stream" }
+        else if source.starts_with("/") { parts[parts.len()-1].clone() }
+        else if parts.len() > 2 { let host = parts[2].split("@"); host.try_pop() ?? "Network stream" }
+        else { "Network stream" }
+    Item { key: "direct:$source", title, source: source.clone() }
+}
+
+test "only an explicit end marks media complete" {
+    let session = Session {}
+    assert progress(mut session, "PROGRESS 42.90 90.5")
+    assert session.position == 42 && session.duration == 90
+    assert !progress(mut session, "STATS 5 peers")
+    assert !session.finished
+    assert progress(mut session, "FINISHED")
+    assert session.finished
+}
+
+test "network inputs cannot open arbitrary local files" {
+    assert !linked("file:///tmp/test")
+    assert !linked("/tmp/test")
+    assert linked("magnet:?xt=urn:btih:test")
+    assert direct("https://sample.example/video?secret=test").title == "sample.example"
+    let args = player_args(direct("/Movies/one film.mp4"), 14, "cache", "/a.srt", false)
+    assert args[4] == "--subtitle" && args[5] == "/a.srt"
+    assert args[args.len()-1] == "/Movies/one film.mp4"
+}

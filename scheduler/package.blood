@@ -1,0 +1,5 @@
+Package {
+    name: "scheduler"
+    toolchain: "0.0.19"
+    ffi: Ffi { symbols: ["bs_*"] }
+}

@@ -1,0 +1,8 @@
+**/build/
+**/.blood/
+.DS_Store
+*.dSYM/
+*.app/
+*.a
+*.o
+**/bloodstream-*

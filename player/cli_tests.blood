@@ -1,0 +1,138 @@
+namespace player.cli
+
+priv fn error_of(args: [str]) -> str {
+    try {
+        let _ = parse(args)?
+        ""
+    } catch {
+        UsageError { message } => message,
+    }
+}
+
+test "parse defaults with minimal arguments" {
+    let opts = try { parse(["--", "/media/movie.mkv"])? } catch { UsageError { message } => fail UsageError { message } }
+    assert opts.source == "/media/movie.mkv"
+    assert opts.cache == ""
+    assert opts.index == -1
+    assert opts.start == 0.0
+    assert !opts.start_set
+    assert opts.title == ""
+    assert opts.subtitle == ""
+    assert !opts.headless
+}
+
+test "parse every option" {
+    let opts = try {
+        parse([
+            "--cache", "/tmp/bs-cache",
+            "--index", "3",
+            "--start", "42.25",
+            "--title", "My Movie",
+            "--subtitle", "https://example.com/en.vtt",
+            "--headless",
+            "--",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        ])?
+    } catch {
+        UsageError { message } => fail UsageError { message }
+    }
+    assert opts.cache == "/tmp/bs-cache"
+    assert opts.index == 3
+    assert opts.start == 42.25
+    assert opts.start_set
+    assert opts.title == "My Movie"
+    assert opts.subtitle == "https://example.com/en.vtt"
+    assert opts.headless
+    assert opts.source.starts_with("magnet:?xt=")
+}
+
+test "parse accepts supported source kinds" {
+    let magnet = try { parse(["--", "magnet:?xt=urn:btih:abc"])? } catch { UsageError { .. } => fail UsageError { message: "magnet rejected" } }
+    assert magnet.source == "magnet:?xt=urn:btih:abc"
+    let torrent = try { parse(["--", "/tmp/movie.torrent"])? } catch { UsageError { .. } => fail UsageError { message: "torrent rejected" } }
+    assert torrent.source == "/tmp/movie.torrent"
+    let http = try { parse(["--", "http://example.com/stream.mp4"])? } catch { UsageError { .. } => fail UsageError { message: "http rejected" } }
+    assert http.source == "http://example.com/stream.mp4"
+    let https = try { parse(["--", "https://example.com/stream.mp4"])? } catch { UsageError { .. } => fail UsageError { message: "https rejected" } }
+    assert https.source == "https://example.com/stream.mp4"
+    let local = try { parse(["--", "relative/movie.mkv"])? } catch { UsageError { .. } => fail UsageError { message: "local path rejected" } }
+    assert local.source == "relative/movie.mkv"
+    let dashed = try { parse(["--", "-movie.mkv"])? } catch { UsageError { .. } => fail UsageError { message: "dashed path rejected" } }
+    assert dashed.source == "-movie.mkv"
+}
+
+test "parse accepts subtitle path or URL" {
+    let path_opts = try { parse(["--subtitle", "/subs/en.srt", "--", "/movie.mkv"])? } catch { UsageError { message } => fail UsageError { message } }
+    assert path_opts.subtitle == "/subs/en.srt"
+    let url_opts = try { parse(["--subtitle", "http://example.com/en.srt", "--", "/movie.mkv"])? } catch { UsageError { message } => fail UsageError { message } }
+    assert url_opts.subtitle == "http://example.com/en.srt"
+}
+
+test "parse defaults index to auto selection and last value wins" {
+    let opts = try { parse(["--index", "1", "--index", "5", "--", "/movie.mkv"])? } catch { UsageError { message } => fail UsageError { message } }
+    assert opts.index == 5
+}
+
+test "rejects missing separator and source" {
+    assert error_of([]).contains("SOURCE")
+    assert error_of(["--headless"]).contains("SOURCE")
+    assert error_of(["/movie.mkv"]).contains("--")
+    assert error_of(["--", ]).contains("SOURCE")
+    assert error_of(["--", "/a.mkv", "/b.mkv"]).contains("extra")
+    assert error_of(["--"]).contains("SOURCE")
+}
+
+test "rejects unknown options and stray positionals" {
+    assert error_of(["--bogus", "--", "/a.mkv"]).contains("unknown option")
+    assert error_of(["-x", "--", "/a.mkv"]).contains("unknown option")
+    assert error_of(["--headless", "extra", "--", "/a.mkv"]).contains("unexpected argument")
+}
+
+test "rejects missing or empty option values" {
+    assert error_of(["--cache"]).contains("requires a value")
+    assert error_of(["--cache", "--", "/a.mkv"]).contains("requires a value")
+    assert error_of(["--cache", "--headless", "--", "/a.mkv"]).contains("requires a value")
+    assert error_of(["--title", "--", "/a.mkv"]).contains("requires a value")
+    assert error_of(["--subtitle"]).contains("requires a value")
+    assert error_of(["--cache", "   ", "--", "/a.mkv"]).contains("non-empty")
+    assert error_of(["--title", "", "--", "/a.mkv"]).contains("non-empty")
+    assert error_of(["--subtitle", "", "--", "/a.mkv"]).contains("non-empty")
+    assert error_of(["--cache", "/", "--", "/a.mkv"]).contains("root")
+}
+
+test "rejects invalid index" {
+    assert error_of(["--index"]).contains("requires a value")
+    assert error_of(["--index", "abc", "--", "/a.mkv"]).contains("invalid index")
+    assert error_of(["--index", "1.5", "--", "/a.mkv"]).contains("invalid index")
+    assert error_of(["--index", "-1", "--", "/a.mkv"]).contains("negative")
+    assert error_of(["--index", "2147483648", "--", "/a.mkv"]).contains("invalid index")
+    assert error_of(["--index", "2147483647", "--", "/a.mkv"]) == ""
+}
+
+test "rejects invalid start time" {
+    assert error_of(["--start"]).contains("requires a value")
+    assert error_of(["--start", "abc", "--", "/a.mkv"]).contains("invalid start")
+    assert error_of(["--start", "-0.5", "--", "/a.mkv"]).contains("non-negative")
+    assert error_of(["--start", "NaN", "--", "/a.mkv"]).contains("finite")
+    assert error_of(["--start", "inf", "--", "/a.mkv"]).contains("finite")
+    assert error_of(["--start", "0", "--", "/a.mkv"]) == ""
+}
+
+test "rejects unsupported or malformed sources" {
+    assert error_of(["--", ""]).contains("empty")
+    assert error_of(["--", "   "]).contains("empty")
+    assert error_of(["--", "magnet:"]).contains("magnet")
+    assert error_of(["--", "magnet:?"]).contains("magnet")
+    assert error_of(["--", "magnet:?dn=name"]).contains("magnet")
+    assert error_of(["--", "magnet:?xt="]).contains("magnet")
+    assert error_of(["--", "movie.torrent"]).contains("absolute")
+    assert error_of(["--", "./movie.torrent"]).contains("absolute")
+    assert error_of(["--", "ftp://example.com/movie.mp4"]).contains("unsupported")
+    assert error_of(["--", "file:///tmp/movie.mp4"]).contains("unsupported")
+    assert error_of(["--", "http://"]).contains("invalid URL")
+    assert error_of(["--", "https://"]).contains("invalid URL")
+    assert error_of(["--", "http:///movie.mp4"]).contains("invalid URL")
+    assert error_of(["--", "http://example.com/a b.mp4"]).contains("invalid URL")
+    assert error_of(["--subtitle", "ftp://example.com/a.srt", "--", "/a.mkv"]).contains("unsupported")
+    assert error_of(["--subtitle", "http://", "--", "/a.mkv"]).contains("invalid URL")
+}

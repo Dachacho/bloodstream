@@ -1,0 +1,86 @@
+namespace icon
+
+test "iconutil invocation is direct and ordered" {
+    let cmd = iconutil_command("build/Bloodstream.iconset", "Bloodstream.icns")
+    assert cmd.program == "/usr/bin/iconutil"
+    assert cmd.timeout_ns > 0
+    assert cmd.args.len() == 5
+    assert cmd.args[0] == "-c"
+    assert cmd.args[1] == "icns"
+    assert cmd.args[2] == "-o"
+    assert cmd.args[3] == "Bloodstream.icns"
+    assert cmd.args[4] == "build/Bloodstream.iconset"
+}
+
+test "only clean zero-exit iconutil runs count as success" {
+    let good = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: [] }
+    assert iconutil_ok(good)
+    let failed = std.sys.BytesOutput { status: .Code { code: 1 }, stdout: [] }
+    assert !iconutil_ok(failed)
+    let killed = std.sys.BytesOutput { status: .Signal { number: 9 }, stdout: [] }
+    assert !iconutil_ok(killed)
+    let unknown = std.sys.BytesOutput { status: .Unknown, stdout: [] }
+    assert !iconutil_ok(unknown)
+    let truncated = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: [], truncated: true }
+    assert !iconutil_ok(truncated)
+    let timed_out = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: [], timed_out: true }
+    assert !iconutil_ok(timed_out)
+}
+
+test "write_iconset stores every named PNG with the right dimensions" {
+    provide { std.sys.MemFs } {
+        let dir = "/icon-build/Bloodstream.iconset"
+        let result = write_iconset(dir)
+        let count = match result {
+            .Ok(n) => n,
+            .Err(_) => 0,
+        }
+        assert count == 10
+        let listed = std.sys.Fs.list(dir)?
+        assert listed.len() == 10
+
+        for entry in ICONSET {
+            let path = std.path.join(dir, entry.name)
+            assert std.sys.Fs.exists(path)?
+            let bytes = std.sys.Fs.read(path)?
+            let header = image.inspect(bytes, image.Caps.default())?
+            assert header.format is .Png
+            assert header.w == entry.size
+            assert header.h == entry.size
+            assert header.has_alpha
+        }
+
+        // Sizes that appear twice are rendered once and emitted byte-identically.
+        let icon_16_2x = std.sys.Fs.read(std.path.join(dir, "icon_16x16@2x.png"))?
+        let icon_32 = std.sys.Fs.read(std.path.join(dir, "icon_32x32.png"))?
+        assert std.bytes.eq(icon_16_2x, icon_32)
+        let icon_128_2x = std.sys.Fs.read(std.path.join(dir, "icon_128x128@2x.png"))?
+        let icon_256 = std.sys.Fs.read(std.path.join(dir, "icon_256x256.png"))?
+        assert std.bytes.eq(icon_128_2x, icon_256)
+        let icon_256_2x = std.sys.Fs.read(std.path.join(dir, "icon_256x256@2x.png"))?
+        let icon_512 = std.sys.Fs.read(std.path.join(dir, "icon_512x512.png"))?
+        assert std.bytes.eq(icon_256_2x, icon_512)
+
+        // The 32 px PNG decodes back to a transparent border, a clear squircle
+        // corner and an opaque centre.
+        let medium = image.decode(icon_16_2x, image.Caps.default())?
+        assert medium.w == 32 && medium.h == 32
+        assert medium.pixels.len() == 32 * 32 * 4
+        assert medium.pixels[3] == 0
+        assert medium.pixels[(3u64 * 32u64 + 3u64) * 4 + 3] == 0
+        assert medium.pixels[(31u64 * 32u64 + 31u64) * 4 + 3] == 0
+        assert medium.pixels[(16u64 * 32u64 + 16u64) * 4 + 3] == 255
+    }
+}
+
+test "a pre-existing bundle directory is replaced, not merged" {
+    provide { std.sys.MemFs } {
+        let dir = "/icon-build/Bloodstream.iconset"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "stale.png"), [1u8, 2, 3])?
+        let result = write_iconset(dir)
+        assert result is .Ok(10)
+        assert !std.sys.Fs.exists(std.path.join(dir, "stale.png"))?
+        assert std.sys.Fs.list(dir)?.len() == 10
+    }
+}

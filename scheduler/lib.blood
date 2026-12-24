@@ -1,0 +1,70 @@
+namespace scheduler
+
+priv fn speed(bytes_per_sec: u64) -> u64 {
+    if bytes_per_sec == 0 { 2000000u64 } else { std.num.min(bytes_per_sec, 64000000u64) }
+}
+
+@export("bs_deadline")
+pub fn deadline(distance: u64, bytes_per_sec: u64) -> u32 {
+    let rate = speed(bytes_per_sec)
+    if distance >= rate * 600 { return 600000 }
+    (distance * 1000 / rate).to_u32()
+}
+
+// Classify libtorrent's relative file paths before the native storage layer
+// inspects the filesystem. Zero rejects the torrent, one is a non-video file.
+@export("bs_classify")
+pub fn classify(path: [u8]) -> u32 {
+    if path.is_empty() || path.len() > 4096 { return 0 }
+    let name = std.text.from_utf8_slice(path) ?? ""
+    if name.is_empty() || name.contains("\\") || name.contains("\0") { return 0 }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.len() > 255 { return 0 }
+    }
+    let parts = std.text.ascii_lower_str(name).split(".")
+    let ext = parts[parts.len()-1]
+    match ext {
+        "mp4" | "mkv" | "avi" | "mov" | "m4v" | "webm" | "ts" | "m2ts" | "mts" |
+        "flv" | "wmv" | "mpg" | "mpeg" | "ogv" | "3gp" | "vob" | "divx" => 2
+        _ => 1
+    }
+}
+
+// Reserve more headroom when the swarm is barely keeping up. Limit the
+// deadline queue even for torrents with unusually small pieces.
+@export("bs_window")
+pub fn window(bytes_per_sec: u64, down_rate: u64, piece_size: u64) -> u64 {
+    if piece_size == 0 { return 0 }
+    let rate = speed(bytes_per_sec)
+    let seconds = if down_rate == 0 { 12u64 } else if down_rate < rate * 2 { 45u64 } else { 20u64 }
+    let bytes = std.num.clamp(rate * seconds, 8388608u64, 134217728u64)
+    std.num.clamp((bytes - 1) / piece_size + 1, 2u64, 256u64)
+}
+
+test "adapt the download horizon to the link budget" {
+    assert window(2000000, 0, 1000000) == 24
+    assert window(2000000, 3000000, 1000000) == 90
+    assert window(2000000, 5000000, 1000000) == 40
+}
+
+test "piece count remains bounded" {
+    assert window(0, 0, 0) == 0
+    assert window(1, 0, 16777216) == 2
+    assert window(0, 0, 16384) == 256
+}
+
+test "reject escaping paths, classify video suffixes without case sensitivity" {
+    assert classify("Season 1/video.MKV") == 2
+    assert classify("notes.txt") == 1
+    assert classify("folder/../movie.mkv") == 0
+    assert classify("/video.mp4") == 0
+    assert classify("path\\file") == 0
+    assert classify("foo//bar") == 0
+}
+
+test "deadlines use the actual stream rate and cap distant requests" {
+    assert deadline(0, 0) == 0
+    assert deadline(4000000, 0) == 2000
+    assert deadline(4000000, 8000000) == 500
+    assert deadline(std.u64.MAX, 1) == 600000
+}

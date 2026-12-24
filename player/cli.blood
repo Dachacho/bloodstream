@@ -1,0 +1,204 @@
+namespace player.cli
+
+/// Command-line validation failure, reported as one `ERROR` line.
+pub struct UsageError {
+    pub message: str = ""
+}
+
+/// Parsed player options. `index = -1` asks the engine to pick the main video.
+pub struct Options {
+    pub source: str = ""
+    pub cache: str = ""
+    pub index: i32 = -1
+    pub start: f64 = 0.0
+    pub start_set: bool = false
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub headless: bool = false
+}
+
+priv fn value_after(args: [str], i: u64, name: str) -> str fails { UsageError } {
+    if i + 1 >= args.len() {
+        fail UsageError { message: "option $name requires a value" }
+    }
+    let next: str = args[i + 1].clone()
+    if next == "--" || next.starts_with("--") {
+        fail UsageError { message: "option $name requires a value" }
+    }
+    if next.trim().is_empty() {
+        fail UsageError { message: "option $name requires a non-empty value" }
+    }
+    next
+}
+
+priv fn parse_index(raw: str) -> i32 fails { UsageError } {
+    let n: i32 = try { std.num.parse_i32(raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail UsageError { message: "invalid index: $raw" },
+    }
+    if n < 0 {
+        fail UsageError { message: "index must not be negative: $raw" }
+    }
+    n
+}
+
+priv fn parse_start(raw: str) -> f64 fails { UsageError } {
+    let v: f64 = try { std.num.parse_f64(raw)? } catch {
+        std.Malformed { .. } => fail UsageError { message: "invalid start time: $raw" },
+    }
+    if !std.f64.is_finite(v) || v < 0.0 {
+        fail UsageError { message: "start time must be a finite non-negative number: $raw" }
+    }
+    v
+}
+
+priv fn validate_http_url(url: str, scheme_len: u64) fails { UsageError } {
+    if url.len() <= scheme_len {
+        fail UsageError { message: "invalid URL: $url" }
+    }
+    let k: u64 = scheme_len
+    while k < url.len() {
+        let c: u8 = url.byte(k)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            fail UsageError { message: "invalid URL: $url" }
+        }
+        k += 1
+    }
+    let host_len: u64 = 0
+    let j: u64 = scheme_len
+    while j < url.len() {
+        let c: u8 = url.byte(j)
+        if c == '/' || c == '?' || c == '#' {
+            break
+        }
+        host_len += 1
+        j += 1
+    }
+    if host_len == 0 {
+        fail UsageError { message: "invalid URL: $url" }
+    }
+}
+
+/// Rejects malformed or unsupported playback sources before touching the engine.
+pub fn validate_source(source: str) fails { UsageError } {
+    if source.trim().is_empty() {
+        fail UsageError { message: "SOURCE must not be empty" }
+    }
+    if source.starts_with("magnet:") {
+        if !source.starts_with("magnet:?") || !source.contains("xt=") {
+            fail UsageError { message: "invalid magnet URI: $source" }
+        }
+        let at: u64 = source.find("xt=") ?? 0
+        if source.len() <= at + 3 || source.byte(at + 3) == '&' {
+            fail UsageError { message: "invalid magnet URI: $source" }
+        }
+        return
+    }
+    if source.starts_with("http://") {
+        validate_http_url(source, 7)?
+        return
+    }
+    if source.starts_with("https://") {
+        validate_http_url(source, 8)?
+        return
+    }
+    if source.contains("://") {
+        fail UsageError { message: "unsupported URL scheme: $source" }
+    }
+    if source.ends_with(".torrent") {
+        if !source.starts_with("/") {
+            fail UsageError { message: ".torrent source must be an absolute path: $source" }
+        }
+        return
+    }
+}
+
+/// Rejects an empty subtitle and unsupported URL schemes; paths are passed through.
+pub fn validate_subtitle(value: str) fails { UsageError } {
+    if value.trim().is_empty() {
+        fail UsageError { message: "subtitle must not be empty" }
+    }
+    if value.starts_with("http://") {
+        validate_http_url(value, 7)?
+        return
+    }
+    if value.starts_with("https://") {
+        validate_http_url(value, 8)?
+        return
+    }
+    if value.contains("://") {
+        fail UsageError { message: "unsupported subtitle URL scheme: $value" }
+    }
+}
+
+/// Parses and validates the full argument list, including the `-- SOURCE` tail.
+pub fn parse(args: [str]) -> Options fails { UsageError } {
+    let opts = Options {}
+    let i: u64 = 0
+    let saw_separator = false
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--" {
+            saw_separator = true
+            i += 1
+            break
+        }
+        if arg == "--headless" {
+            opts.headless = true
+            i += 1
+            continue
+        }
+        if arg == "--cache" {
+            let value = value_after(args, i, arg)?
+            if value == "/" {
+                fail UsageError { message: "cache directory must not be the filesystem root" }
+            }
+            opts.cache = value
+            i += 2
+            continue
+        }
+        if arg == "--index" {
+            let raw = value_after(args, i, arg)?
+            opts.index = parse_index(raw)?
+            i += 2
+            continue
+        }
+        if arg == "--start" {
+            let raw = value_after(args, i, arg)?
+            opts.start = parse_start(raw)?
+            opts.start_set = true
+            i += 2
+            continue
+        }
+        if arg == "--title" {
+            opts.title = value_after(args, i, arg)?
+            i += 2
+            continue
+        }
+        if arg == "--subtitle" {
+            let value = value_after(args, i, arg)?
+            validate_subtitle(value)?
+            opts.subtitle = value
+            i += 2
+            continue
+        }
+        if arg.starts_with("-") {
+            fail UsageError { message: "unknown option: $arg" }
+        }
+        fail UsageError { message: "unexpected argument: $arg (use -- before SOURCE)" }
+    }
+    if !saw_separator {
+        fail UsageError { message: "missing -- before SOURCE" }
+    }
+    let remaining = args.len() - i
+    if remaining == 0 {
+        fail UsageError { message: "missing SOURCE" }
+    }
+    if remaining > 1 {
+        let extra: str = args[i + 1].clone()
+        fail UsageError { message: "unexpected extra argument: $extra" }
+    }
+    let source: str = args[i].clone()
+    validate_source(source)?
+    opts.source = source
+    opts
+}

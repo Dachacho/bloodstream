@@ -1,0 +1,463 @@
+namespace icon
+
+// Bloodstream app icon, drawn analytically with signed distance fields and
+// encoded through pkg/image. Every pixel of every iconset entry is produced here.
+
+pub const CANVAS: u32 = 1024
+
+pub struct IconEntry {
+    pub name: str
+    pub size: u32,
+}
+
+/// The ten PNGs Apple's `iconutil` expects inside a `.iconset` bundle.
+pub const ICONSET: [IconEntry; 10] = [
+    IconEntry { name: "icon_16x16.png", size: 16 },
+    IconEntry { name: "icon_16x16@2x.png", size: 32 },
+    IconEntry { name: "icon_32x32.png", size: 32 },
+    IconEntry { name: "icon_32x32@2x.png", size: 64 },
+    IconEntry { name: "icon_128x128.png", size: 128 },
+    IconEntry { name: "icon_128x128@2x.png", size: 256 },
+    IconEntry { name: "icon_256x256.png", size: 256 },
+    IconEntry { name: "icon_256x256@2x.png", size: 512 },
+    IconEntry { name: "icon_512x512.png", size: 512 },
+    IconEntry { name: "icon_512x512@2x.png", size: 1024 },
+]
+
+// The artwork sits inside a centered 80% square, leaving a 10% clear margin
+// on every side. Coordinates inside that square run from -1 to 1.
+priv const TILE_HALF_CANVAS: f64 = 0.80
+priv const SQUIRCLE_EXP: f64 = 5.0
+
+@derive(Copy)
+pub struct V2 {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub fn v2(x: f64, y: f64) -> V2 {
+    V2 { x, y }
+}
+
+pub fn V2.add(a: V2, b: V2) -> V2 {
+    V2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn V2.sub(a: V2, b: V2) -> V2 {
+    V2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn V2.scale(a: V2, k: f64) -> V2 {
+    V2 { x: a.x * k, y: a.y * k }
+}
+
+pub fn V2.dot(a: V2, b: V2) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn V2.length(a: V2) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y)
+}
+
+/// Linear-light RGB with channels nominally in 0..1.
+@derive(Copy)
+pub struct Rgb {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+priv const WHITE: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 }
+
+pub fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn linear_to_srgb(c: f64) -> f64 {
+    let v = clampf(c, 0.0, 1.0)
+    if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055
+    }
+}
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Rgb {
+    let k: f64 = 1.0 / 255.0
+    Rgb {
+        r: srgb_to_linear(r.to_f64() * k),
+        g: srgb_to_linear(g.to_f64() * k),
+        b: srgb_to_linear(b.to_f64() * k),
+    }
+}
+
+pub fn mix_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    Rgb {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+    }
+}
+
+pub fn Rgb.add(a: Rgb, b: Rgb) -> Rgb {
+    Rgb { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b }
+}
+
+pub fn Rgb.scale(a: Rgb, k: f64) -> Rgb {
+    Rgb { r: a.r * k, g: a.g * k, b: a.b * k }
+}
+
+/// Linear channel to an sRGB byte, rounded half up.
+pub fn channel_u8(c: f64) -> u8 {
+    (clampf(linear_to_srgb(c), 0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8()
+}
+
+// ----- palette -----
+
+pub struct Palette {
+    pub tile_top: Rgb,
+    pub tile_bottom: Rgb,
+    pub halo: Rgb,
+    pub g0: Rgb,
+    pub g1: Rgb,
+    pub g2: Rgb,
+    pub g3: Rgb,
+}
+
+/// All colors are given once as sRGB and carried in linear light while shading.
+pub fn make_palette() -> Palette {
+    Palette {
+        tile_top: rgb(41, 40, 47),
+        tile_bottom: rgb(16, 15, 20),
+        halo: rgb(255, 82, 64),
+        g0: rgb(255, 114, 88),
+        g1: rgb(255, 72, 60),
+        g2: rgb(224, 36, 54),
+        g3: rgb(142, 12, 42),
+    }
+}
+
+// ----- scalar helpers -----
+
+priv fn clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn minf(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn maxf(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Hermite smoothstep; edges may be given in either order.
+pub fn smooth(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = clampf((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// ----- signed distance fields -----
+
+/// Signed distance to the rounded-square tile (superellipse, Apple-like fill).
+pub fn squircle_sdf(x: f64, y: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    let ax4 = ax * ax * ax * ax
+    let ay4 = ay * ay * ay * ay
+    let s = ax4 * ax + ay4 * ay
+    if s < 1e-12 { return -1.0 }
+    let inv_n: f64 = 1.0 / SQUIRCLE_EXP
+    let g = std.f64.pow(s, inv_n) - 1.0
+    let sx: f64 = if x < 0.0 { -1.0 } else if x > 0.0 { 1.0 } else { 0.0 }
+    let sy: f64 = if y < 0.0 { -1.0 } else if y > 0.0 { 1.0 } else { 0.0 }
+    let base = std.f64.pow(s, inv_n - 1.0)
+    let gx = base * ax4 * sx
+    let gy = base * ay4 * sy
+    let gl = std.f64.sqrt(gx * gx + gy * gy)
+    if gl < 1e-12 { return -1.0 }
+    g / gl
+}
+
+/// Exact signed distance to a triangle (negative inside).
+pub fn sd_triangle(p: V2, a: V2, b: V2, c: V2) -> f64 {
+    let e0 = b.sub(a)
+    let e1 = c.sub(b)
+    let e2 = a.sub(c)
+    let v0 = p.sub(a)
+    let v1 = p.sub(b)
+    let v2 = p.sub(c)
+    let pq0 = v0.sub(e0.scale(clampf(v0.dot(e0) / e0.dot(e0), 0.0, 1.0)))
+    let pq1 = v1.sub(e1.scale(clampf(v1.dot(e1) / e1.dot(e1), 0.0, 1.0)))
+    let pq2 = v2.sub(e2.scale(clampf(v2.dot(e2) / e2.dot(e2), 0.0, 1.0)))
+    let cross = e0.x * e2.y - e0.y * e2.x
+    let s: f64 = if cross < 0.0 { -1.0 } else { 1.0 }
+    let d0x = pq0.dot(pq0)
+    let d1x = pq1.dot(pq1)
+    let d2x = pq2.dot(pq2)
+    let d0y = s * (v0.x * e0.y - v0.y * e0.x)
+    let d1y = s * (v1.x * e1.y - v1.y * e1.x)
+    let d2y = s * (v2.x * e2.y - v2.y * e2.x)
+    let dx = minf(minf(d0x, d1x), d2x)
+    let dy = minf(minf(d0y, d1y), d2y)
+    let sg: f64 = if dy < 0.0 { -1.0 } else if dy > 0.0 { 1.0 } else { 0.0 }
+    -std.f64.sqrt(dx) * sg
+}
+
+/// Polynomial smooth minimum: union of two distances with a blended seam.
+pub fn smin(a: f64, b: f64, k: f64) -> f64 {
+    let h = clampf(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    b + (a - b) * h - k * h * (1.0 - h)
+}
+
+/// Tapered capsule from `a` (radius `ra`) to `b` (radius `rb`).
+pub fn uneven_capsule(p: V2, a: V2, b: V2, ra: f64, rb: f64) -> f64 {
+    let q = p.sub(a)
+    let pb = b.sub(a)
+    let h = pb.dot(pb)
+    let qx = std.f64.abs(q.x * pb.y - q.y * pb.x) / h
+    let qy = q.dot(pb) / h
+    let bb = ra - rb
+    let cx = std.f64.sqrt(h - bb * bb)
+    let cy = bb
+    let k = cx * qy - cy * qx
+    let m = cx * qx + cy * qy
+    let n = qx * qx + qy * qy
+    if k < 0.0 {
+        std.f64.sqrt(h * n) - ra
+    } else if k > cx {
+        std.f64.sqrt(h * (n + 1.0 - 2.0 * qy)) - rb
+    } else {
+        m - ra
+    }
+}
+
+/// The rounded play triangle: an inner triangle inflated by `r`.
+@derive(Copy)
+pub struct Mark {
+    a: V2,
+    b: V2,
+    c: V2,
+    r: f64,
+}
+
+// The sharp play vertices are shifted slightly right of the tile center to
+// balance the tail; the rounded tip lands near x = 0.63.
+priv const MARK_CX: f64 = 0.072
+priv const SHARP_A: V2 = V2 { x: -0.49, y: -0.65 }
+priv const SHARP_B: V2 = V2 { x: 0.83, y: 0.0 }
+priv const SHARP_C: V2 = V2 { x: -0.49, y: 0.65 }
+priv const MARK_RADIUS: f64 = 0.155
+
+/// Builds the play triangle at `scale`, pivoting on its optical center.
+pub fn make_mark(scale: f64) -> Mark {
+    let a = V2 { x: MARK_CX + (SHARP_A.x - MARK_CX) * scale, y: SHARP_A.y * scale }
+    let b = V2 { x: MARK_CX + (SHARP_B.x - MARK_CX) * scale, y: SHARP_B.y * scale }
+    let c = V2 { x: MARK_CX + (SHARP_C.x - MARK_CX) * scale, y: SHARP_C.y * scale }
+    let ab = b.sub(a)
+    let bc = c.sub(b)
+    let ca = a.sub(c)
+    let lab = ab.length()
+    let lbc = bc.length()
+    let lca = ca.length()
+    let perim = lab + lbc + lca
+    let area2 = std.f64.abs(ab.x * (c.y - a.y) - ab.y * (c.x - a.x))
+    let inradius = area2 / perim
+    let ix = (a.x * lbc + b.x * lca + c.x * lab) / perim
+    let iy = (a.y * lbc + b.y * lca + c.y * lab) / perim
+    let r = MARK_RADIUS * scale
+    let k = r / inradius
+    let ia = V2 { x: a.x + (ix - a.x) * k, y: a.y + (iy - a.y) * k }
+    let ib = V2 { x: b.x + (ix - b.x) * k, y: b.y + (iy - b.y) * k }
+    let ic = V2 { x: c.x + (ix - c.x) * k, y: c.y + (iy - c.y) * k }
+    Mark { a: ia, b: ib, c: ic, r }
+}
+
+/// Signed distance to the Bloodstream mark: a soft rounded play triangle whose
+/// lower-left corner streams into a tapered, rounded tail.
+pub fn mark_sdf(m: Mark, x: f64, y: f64) -> f64 {
+    let p = V2 { x, y }
+    let body = sd_triangle(p, m.a, m.b, m.c) - m.r
+    let t1 = uneven_capsule(p, v2(-0.385, 0.34), v2(-0.595, 0.49), 0.145, 0.09)
+    let t2 = uneven_capsule(p, v2(-0.595, 0.49), v2(-0.825, 0.52), 0.085, 0.05)
+    smin(body, smin(t1, t2, 0.07), 0.11)
+}
+
+/// Size-specific scale: small renders get a slightly larger body so the mark
+/// stays crisp once its corners are only a pixel or two wide.
+pub fn mark_scale(size: u32) -> f64 {
+    if size <= 16 {
+        1.10
+    } else if size <= 32 {
+        1.06
+    } else {
+        1.0
+    }
+}
+
+// ----- shading -----
+
+@derive(Copy)
+pub struct Sample {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// Charcoal tile with a warm halo, top sheen, inner rim light and vignette.
+pub fn tile_color(x: f64, y: f64, dt: f64, pal: Palette) -> Rgb {
+    let ty = clampf(0.5 + 0.41 * y + 0.05 * x, 0.0, 1.0)
+    let ty_s = ty * ty * (3.0 - 2.0 * ty)
+    let c0 = mix_rgb(pal.tile_top, pal.tile_bottom, ty_s)
+
+    // Warm coral spill behind the mark.
+    let hx = x - 0.06
+    let hy = y
+    let halo = std.f64.exp(-(hx * hx + hy * hy) / 0.26)
+    let c1 = c0.add(pal.halo.scale(0.11 * halo))
+
+    let top_w = smooth(0.15, -1.0, y)
+    let bottom_w = smooth(-0.05, 1.0, y)
+
+    // Soft light falling from the upper left.
+    let c2 = c1.add(WHITE.scale(0.028 * top_w * top_w))
+
+    // Gentle vignette toward the lower right keeps the tile grounded.
+    let c3 = c2.scale(1.0 - 0.10 * smooth(0.25, 1.15, 0.35 * x + 0.95 * y))
+
+    // Inner rim light: a faint highlight along the top, a quieter one below.
+    let inside = minf(dt, 0.0)
+    let band = std.f64.exp(inside / 0.012)
+    let c4 = c3.add(WHITE.scale(band * (0.13 * top_w + 0.040 * bottom_w)))
+    c4.scale(1.0 - 0.22 * std.f64.exp(inside / 0.040) * bottom_w)
+}
+
+/// Four-stop gradient from coral light through vivid coral red to deep crimson.
+pub fn gradient(t: f64, pal: Palette) -> Rgb {
+    if t < 0.33 {
+        mix_rgb(pal.g0, pal.g1, clampf(t / 0.33, 0.0, 1.0))
+    } else if t < 0.66 {
+        mix_rgb(pal.g1, pal.g2, clampf((t - 0.33) / 0.33, 0.0, 1.0))
+    } else {
+        mix_rgb(pal.g2, pal.g3, clampf((t - 0.66) / 0.34, 0.0, 1.0))
+    }
+}
+
+/// Coral-to-crimson fill with a soft top sheen and a rounded glass bevel.
+pub fn mark_color(m: Mark, x: f64, y: f64, d: f64, pal: Palette) -> Rgb {
+    let t = clampf(0.50 + 0.76 * y + 0.10 * x, 0.0, 1.0)
+    let c0 = gradient(t, pal)
+
+    let top = smooth(0.05, -0.60, y)
+    let c1 = c0.add(WHITE.scale(0.042 * top * top))
+
+    let h: f64 = 0.006
+    let nx = mark_sdf(m, x + h, y) - mark_sdf(m, x - h, y)
+    let ny = mark_sdf(m, x, y + h) - mark_sdf(m, x, y - h)
+    let nl = std.f64.sqrt(nx * nx + ny * ny)
+    let e = clampf(std.f64.exp(d / 0.022), 0.0, 1.0)
+    if nl <= 1e-9 {
+        return c1
+    }
+    let ux = nx / nl
+    let uy = ny / nl
+    let lit = -(ux * 0.42 + uy * 0.91)
+    let hi = clampf(lit, 0.0, 1.0)
+    let lo = clampf(-lit, 0.0, 1.0)
+    let c2 = c1.add(WHITE.scale(e * hi * 0.46))
+    c2.scale(1.0 - e * lo * 0.28)
+}
+
+/// Shades one sub-sample in tile coordinates and returns premultiplied linear RGB + alpha.
+pub fn shade(x: f64, y: f64, step: f64, m: Mark, pal: Palette) -> Sample {
+    let dt = squircle_sdf(x, y)
+    let cov = clampf(0.5 - dt / step, 0.0, 1.0)
+    if cov <= 0.0 {
+        return Sample { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    }
+    let c0 = tile_color(x, y, dt, pal)
+
+    // Soft drop shadow cast by the mark onto the tile.
+    let d_sh = mark_sdf(m, x, y - 0.060)
+    let s1 = maxf(d_sh, 0.0)
+    let near = std.f64.exp(-(s1 * s1) / (2.0 * 0.055 * 0.055))
+    let d_amb = mark_sdf(m, x, y - 0.035)
+    let s2 = maxf(d_amb, 0.0)
+    let far = std.f64.exp(-(s2 * s2) / (2.0 * 0.14 * 0.14))
+    let c1 = c0.scale(1.0 - clampf(0.58 * near + 0.30 * far, 0.0, 0.85))
+
+    let d = mark_sdf(m, x, y)
+    let m_cov = clampf(0.5 - d / step, 0.0, 1.0)
+    let c2 = if m_cov > 0.0 {
+        let mc = mark_color(m, x, y, d, pal)
+        mix_rgb(c1, mc, m_cov)
+    } else {
+        c1
+    }
+    Sample { r: c2.r * cov, g: c2.g * cov, b: c2.b * cov, a: cov }
+}
+
+pub fn supersample(size: u32) -> u32 {
+    if size <= 32 {
+        8
+    } else if size <= 128 {
+        4
+    } else {
+        2
+    }
+}
+
+/// Renders the icon at `size` x `size` as straight RGBA8 pixels.
+pub fn render_rgba(size: u32) -> Vec<u8> {
+    let n = size.to_f64()
+    let ss = supersample(size)
+    let ssf = ss.to_f64()
+    let inv_n = 2.0 / n
+    let sub = inv_n / ssf
+    let step = sub / TILE_HALF_CANVAS
+    let inv_tile = 1.0 / TILE_HALF_CANVAS
+    let inv_count = 1.0 / (ssf * ssf)
+    let mark = make_mark(mark_scale(size))
+    let pal = make_palette()
+    let pixels: Vec<u8> = Vec.with_capacity(size.to_u64() * size.to_u64() * 4)
+    for py in 0..size {
+        let base_y = py.to_f64() * inv_n - 1.0
+        for px in 0..size {
+            let base_x = px.to_f64() * inv_n - 1.0
+            let ar = 0.0
+            let ag = 0.0
+            let ab = 0.0
+            let aa = 0.0
+            for sy in 0..ss {
+                let y = (base_y + (sy.to_f64() + 0.5) * sub) * inv_tile
+                for sx in 0..ss {
+                    let x = (base_x + (sx.to_f64() + 0.5) * sub) * inv_tile
+                    let s = shade(x, y, step, mark, pal)
+                    ar += s.r
+                    ag += s.g
+                    ab += s.b
+                    aa += s.a
+                }
+            }
+            let alpha = aa * inv_count
+            if alpha > 0.0 {
+                let unpre = 1.0 / aa
+                pixels.push(channel_u8(ar * unpre))
+                pixels.push(channel_u8(ag * unpre))
+                pixels.push(channel_u8(ab * unpre))
+                pixels.push((clampf(alpha, 0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8())
+            } else {
+                pixels.push(0)
+                pixels.push(0)
+                pixels.push(0)
+                pixels.push(0)
+            }
+        }
+    }
+    pixels
+}

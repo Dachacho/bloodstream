@@ -1,0 +1,158 @@
+namespace app
+
+priv fn pump(mut c: Child) -> str needs { std.sys.Process } {
+    let out = ""
+    loop (spins: u64 = 0) {
+        let chunk = read_child(mut c)
+        if chunk.len() > 0 {
+            out.push(chunk)
+            continue(0)
+        }
+        if !child_running(c) {
+            let last = read_child(mut c)
+            if last.len() > 0 {
+                out.push(last)
+                continue(0)
+            }
+            break
+        }
+        if spins > 500000000 { break }
+        continue(spins + 1)
+    }
+    return out
+}
+
+test "default child is inert" {
+    provide { std.sys.SystemProcess } {
+        let c = Child {}
+        assert !child_running(c)
+        assert !child_failed(c)
+        assert read_child(mut c) == ""
+        stop_child(mut c)
+        assert !child_running(c)
+        assert !child_failed(c)
+        close_child(move c)
+    }
+}
+
+test "args are direct and preserve empty, spaces, and dashes" {
+    provide { std.sys.SystemProcess } {
+        let c = start_child("/bin/sh", [
+            "-c",
+            "for a in \"$$@\"; do printf '%s\\n' \"$$a\"; done",
+            "sh",
+            "--cache",
+            "a b",
+            "",
+            "--",
+            "-source",
+        ])
+        let out = pump(mut c)
+        assert !child_failed(c)
+        assert out == "--cache\na b\n\n--\n-source\n"
+        close_child(move c)
+    }
+}
+
+test "read_child is nonblocking and stop kills a sleeping child" {
+    provide { std.sys.SystemProcess } {
+        let c = start_child("/bin/sleep", ["5"])
+        assert child_running(c)
+        assert read_child(mut c) == ""
+        stop_child(mut c)
+        assert !child_running(c)
+        assert !child_failed(c)
+        close_child(move c)
+    }
+}
+
+test "partial lines and split UTF-8 are buffered until newline" {
+    provide { std.sys.SystemProcess } {
+        let c = start_child("/bin/sh", [
+            "-c",
+            "printf 'one\\n\\342'; sleep 0.05; printf '\\234\\205two\\n'; sleep 0.05; printf 'tail'",
+        ])
+        let out = pump(mut c)
+        assert !child_failed(c)
+        assert out == "one\n✅two\ntail"
+        close_child(move c)
+    }
+}
+
+test "single JSON output without newline is flushed at EOF" {
+    provide { std.sys.SystemProcess } {
+        let c = start_child("/bin/sh", ["-c", "printf '{\"ok\":true}'"])
+        let out = pump(mut c)
+        assert !child_failed(c)
+        assert out == "{\"ok\":true}"
+        close_child(move c)
+    }
+}
+
+test "incomplete trailing UTF-8 at EOF is dropped" {
+    provide { std.sys.SystemProcess } {
+        let c = start_child("/bin/sh", ["-c", "printf 'ok\\342'"])
+        let out = pump(mut c)
+        assert !child_failed(c)
+        assert out == "ok"
+        close_child(move c)
+    }
+}
+
+test "exit codes and spawn failures set flags" {
+    provide { std.sys.SystemProcess } {
+        let ok = start_child("/bin/sh", ["-c", "exit 0"])
+        assert pump(mut ok) == ""
+        assert !child_failed(ok)
+
+        let bad = start_child("/bin/sh", ["-c", "exit 3"])
+        assert pump(mut bad) == ""
+        assert child_failed(bad)
+        assert !child_running(bad)
+
+        let missing = start_child("/definitely/not/a/real/binary-xyz", [])
+        assert child_failed(missing)
+        assert !child_running(missing)
+        assert read_child(mut missing) == ""
+        stop_child(mut missing)
+        close_child(move ok)
+        close_child(move bad)
+        close_child(move missing)
+    }
+}
+
+test "short-lived child stays running until read_child drains it" {
+    provide { std.sys.SystemProcess } {
+        let c = start_child("/bin/sh", ["-c", "printf 'late\\n'; exit 2"])
+        assert child_running(c)
+        let out = pump(mut c)
+        assert out == "late\n"
+        assert !child_running(c)
+        assert child_failed(c)
+        assert read_child(mut c) == ""
+        close_child(move c)
+    }
+}
+
+test "8 MiB no-newline payload is accepted and overflow fails" {
+    provide { std.sys.SystemProcess } {
+        let big = start_child("/bin/sh", [
+            "-c",
+            "head -c 8388608 /dev/zero | tr '\\000' 'a'",
+        ])
+        let out = pump(mut big)
+        assert out.len() == 8388608
+        assert !child_failed(big)
+        close_child(move big)
+
+        let over = start_child("/bin/sh", [
+            "-c",
+            "head -c 8388609 /dev/zero | tr '\\000' 'a'",
+        ])
+        let dropped = pump(mut over)
+        assert dropped.len() == 0
+        assert child_failed(over)
+        stop_child(mut over)
+        close_child(move over)
+    }
+}

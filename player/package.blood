@@ -1,0 +1,15 @@
+Package {
+    name: "player"
+    toolchain: "0.0.19"
+    version: "0.1.0"
+    entry: "player.main"
+    ffi: Ffi {
+        symbols: ["bs_*"]
+        macos: Link {
+            lib_dirs: ["build"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+            libs: ["engine", "scheduler", "mpv", "torrent-rasterbar", "c++"]
+            frameworks: ["AppKit", "Foundation"]
+        }
+    }
+}

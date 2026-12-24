@@ -1,0 +1,169 @@
+namespace app
+
+@derive(std.Json)
+pub struct Item {
+    pub key: str = ""
+    pub title: str = ""
+    pub r#type: str = ""
+    pub id: str = ""
+    pub poster: str = ""
+    pub description: str = ""
+    pub year: str = ""
+    pub source: str = ""
+    pub index: i64 = -1
+    pub url: str = ""
+    pub genres: Vec<str> = []
+}
+
+pub struct Page {
+    pub route: str = "movie"
+    pub items: Vec<Item> = []
+    pub query: str = ""
+    pub offset: u64 = 0
+    pub selected: Item = Item {}
+    pub subtitle: str = ""
+    pub subtitle_label: str = ""
+    pub personalized: bool = false
+}
+
+pub struct Card {
+    pub image: ui.ImageId = ui.ImageId { raw: 0 }
+    pub saved: bool = false
+    pub caption: str = ""
+    pub percent: u64 = 0
+}
+
+pub enum Msg {
+    Navigate(str)
+    Select(u64)
+    Save(u64)
+    Remove(u64)
+    Edit(str)
+    Submit
+    Refresh
+    Back
+    Previous
+    Next
+    Open
+    SubtitleFile
+    Subtitles
+    ClearSubtitle
+    ClearCache
+    Privacy
+    Recommend
+    Stop
+    Theme
+    Autoplay
+    Quality
+    Clear
+}
+
+@derive(std.Json, Copy)
+pub struct Preferences {
+    pub light: bool = false
+    pub autoplay: bool = false
+    pub quality: u64 = 0
+}
+
+pub struct State {
+    pub page: Page = Page {}
+    pub prefs: Preferences = Preferences {}
+    pub back: Vec<Page> = []
+    pub cards: Vec<Card> = []
+    pub pending: Vec<Msg> = []
+    pub field: str = ""
+    pub loading: bool = false
+    pub playing: bool = false
+    pub private_session: bool = false
+    pub confirm_cache: bool = false
+    pub status: str = ""
+    pub error: str = ""
+    pub revision: u64 = 0
+}
+
+pub const BATCH: u64 = 36
+
+pub fn is_library(route: str) -> bool {
+    route == "history" || route == "favorites" || route == "continue"
+}
+
+pub fn catalog(route: str) -> bool { route == "movie" || route == "series" }
+
+pub fn clock(seconds: u64) -> str {
+    let rest = seconds % 60
+    let pad = if rest < 10 { "0" } else { "" }
+    "${seconds / 60}:$pad$rest"
+}
+
+pub fn short(text: str, n: u64) -> str {
+    if text.len() <= n { return text.clone() }
+    "${text[0..text.floor_char_boundary(n)]}…"
+}
+
+pub fn quality_label(q: u64) -> str {
+    match q { 1 => "4K", 2 => "1080p", 3 => "720p", _ => "Any quality" }
+}
+
+pub fn rank(mut items: Vec<Item>, q: u64) {
+    if q == 0 { return }
+    let label = quality_label(q)
+    items.sort_by_key { x =>
+        let name = "${x.title} ${x.description}"
+        !(name.contains(label) || (q == 1 && (name.contains("2160") || name.contains("4k"))))
+    }
+}
+
+test "preserve add-on order within the preferred resolution" {
+    let items: Vec<Item> = [Item { title: "720p" }, Item { title: "HD 1080p" }, Item { title: "1080p" }]
+    rank(mut items, 2)
+    assert items[0].title == "HD 1080p"
+    assert items[2].title == "720p"
+}
+
+test "progress and international titles" {
+    assert clock(725) == "12:05"
+    assert short("Léon", 2) == "L…"
+    let row = Item { r#type: "movie", title: "Léon" }
+    assert std.json.encode(row).contains("\"type\":\"movie\"")
+}
+
+// Use only local genre matches. Keep the provider order for ties and put
+// titles the viewer has already saved or watched after unfamiliar titles.
+pub fn personalize(mut items: Vec<Item>, records: Vec<Record>) -> bool {
+    let tastes: Vec<str> = []
+    let seen: Vec<str> = []
+    for row in records {
+        if !row.favorite && !row.finished { continue }
+        let movie = std.json.decode<Item>(row.data) ?? Item {}
+        if movie.genres.is_empty() { continue }
+        seen.push(movie.key.clone())
+        for genre in movie.genres {
+            if !genre.is_empty() && tastes.len() < 300 {
+                tastes.push(std.text.ascii_lower_str(genre))
+            }
+        }
+        if tastes.len() >= 300 { break }
+    }
+    if tastes.is_empty() { return false }
+    items.sort_by_key { movie =>
+        let score = 0i64
+        if seen.contains(movie.key) { score = 1 }
+        else {
+            for genre in movie.genres {
+                let name = std.text.ascii_lower_str(genre)
+                for taste in tastes { if name == taste { score -= 1 } }
+            }
+        }
+        score
+    }
+    true
+}
+
+test "local discovery favors related, unseen titles" {
+    let saved = Item { key: "one", genres: ["Sci-Fi"] }
+    let rows: Vec<Record> = [Record { key: "one", title: "", data: std.json.encode(saved), position: 0, duration: 0, favorite: true, finished: false }]
+    let items: Vec<Item> = [saved.clone(), Item { key: "two", genres: ["Comedy"] }, Item { key: "three", genres: ["sci-fi"] }]
+    assert !personalize(mut items, [])
+    assert personalize(mut items, rows)
+    assert items[0].key == "three" && items[2].key == "one"
+}

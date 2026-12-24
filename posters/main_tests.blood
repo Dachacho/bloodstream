@@ -1,0 +1,183 @@
+namespace posters
+
+priv fn sample_source() -> image.Image {
+    let w: u32 = 12
+    let h: u32 = 18
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push((x * 20).to_u8())
+            pixels.push((y * 12).to_u8())
+            pixels.push(190u8)
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+test "accepts only safe https URLs" {
+    assert is_https_url("https://example.com/a.png")
+    assert is_https_url("HTTPS://EXAMPLE.COM/a?b=c")
+    assert !is_https_url("")
+    assert !is_https_url("http://example.com/a.png")
+    assert !is_https_url("file:///tmp/a.png")
+    assert !is_https_url("ftp://example.com/a.png")
+    assert !is_https_url("https://")
+    assert !is_https_url("https://example.com/a b.png")
+    assert !is_https_url(" https://example.com/a.png")
+    assert !is_https_url("https://example.com/a\nb")
+    assert !is_https_url("-o/tmp/x")
+}
+
+test "cache names are stable, distinct, and path-safe" {
+    let a = cache_filename("https://example.com/a.png")
+    let b = cache_filename("https://example.com/b.png")
+    assert a.len() == 69
+    assert a.ends_with(".rgba")
+    assert std.enc.is_lower_hex(a[0..64])
+    assert a == cache_filename("https://example.com/a.png")
+    assert a != b
+    assert !a.contains(" ")
+    assert is_cache_filename(a)
+    assert !is_cache_filename("not-a-cache.rgba")
+    assert !is_cache_filename("${fingerprint("https://example.com/a.png").upper()}.rgba")
+    assert cache_path("/tmp/cache", "https://example.com/a.png") == std.path.join("/tmp/cache", a)
+}
+
+test "curl command is direct, HTTPS-only, bounded, and shell-free" {
+    let url = "https://example.com/poster.jpg?x=1&y=2"
+    let cmd = curl_command(url)
+    assert cmd.program == "/usr/bin/curl"
+    assert cmd.timeout_ns == CURL_TIMEOUT_NS
+    assert cmd.args.contains("--location")
+    assert cmd.args.contains("--fail")
+    assert cmd.args.contains("--globoff")
+    assert cmd.args.contains("--proto")
+    assert cmd.args.contains("--proto-redir")
+    assert cmd.args.contains("--max-redirs")
+    assert cmd.args.contains("--connect-timeout")
+    assert cmd.args.contains("--max-time")
+    assert cmd.args.contains("--max-filesize")
+    assert cmd.args.contains("8388608")
+    assert cmd.args.contains("--")
+    assert cmd.args[cmd.args.len() - 1] == url
+    let https_restrictions: u64 = 0
+    for arg in cmd.args {
+        if arg == "=https" { https_restrictions += 1 }
+        assert arg != "-c"
+        assert arg != "--config"
+        assert arg != "-o"
+        assert arg != "--output"
+    }
+    assert https_restrictions == 2
+}
+
+test "only complete zero-exit downloads are accepted" {
+    let good = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: [1, 2, 3] }
+    assert output_ok(good)
+    let failed = std.sys.BytesOutput { status: .Code { code: 22 }, stdout: [1, 2, 3] }
+    assert !output_ok(failed)
+    let empty = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: [] }
+    assert !output_ok(empty)
+    let timed = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: [1], timed_out: true }
+    assert !output_ok(timed)
+    let truncated = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: [1], truncated: true }
+    assert !output_ok(truncated)
+    let spawn_error = std.sys.BytesOutput {
+        status: .Code { code: 0 },
+        stdout: [1],
+        spawn: .Some(std.sys.io(std.sys.IoKind.NotFound, "/usr/bin/curl")),
+    }
+    assert !output_ok(spawn_error)
+}
+
+test "PNG, JPEG, and WebP decode and resample to exact RGBA8 posters" {
+    let png = image.png_encode(sample_source()) ?? Vec.new<u8>()
+    let jpeg = image.jpeg_encode_420(sample_source(), 88) ?? Vec.new<u8>()
+    let webp = image.webp_encode(sample_source()) ?? Vec.new<u8>()
+    assert png.len() > 0 && jpeg.len() > 0 && webp.len() > 0
+
+    let from_png = match process_image(png) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let from_jpeg = match process_image(jpeg) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let from_webp = match process_image(webp) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    }
+    assert from_png.len() == RGBA_BYTES
+    assert from_jpeg.len() == RGBA_BYTES
+    assert from_webp.len() == RGBA_BYTES
+    assert from_png[3] == 255 && from_png[RGBA_BYTES - 1] == 255
+    assert from_jpeg[3] == 255 && from_jpeg[RGBA_BYTES - 1] == 255
+    assert from_webp[3] == 255 && from_webp[RGBA_BYTES - 1] == 255
+    assert (process_image(b"not an image").is_err())
+}
+
+test "cache accepts only exact-size RGBA files and stores posters" {
+    provide { std.sys.MemFs } {
+        let dir = "/cache"
+        std.sys.Fs.make_dir_all(dir)?
+        let url = "https://example.com/poster.png"
+        let path = cache_path(dir, url)
+        assert !cache_valid(path)
+        std.sys.Fs.write_atomic(path, Vec.filled(RGBA_BYTES - 1, 1u8))?
+        assert !cache_valid(path)
+        std.sys.Fs.write_atomic(path, Vec.filled(RGBA_BYTES + 1, 1u8))?
+        assert !cache_valid(path)
+        std.sys.Fs.write_atomic(path, Vec.filled(RGBA_BYTES, 5u8))?
+        assert cache_valid(path)
+
+        let other = "https://example.com/other.png"
+        let stored = store_poster(dir, other, Vec.filled(RGBA_BYTES, 9u8)) ?? ""
+        assert stored == cache_filename(other)
+        assert cache_valid(cache_path(dir, other))
+    }
+}
+
+test "prune cache enforces the disk budget" {
+    provide { std.sys.MemFs } {
+        let dir = "/cache"
+        std.sys.Fs.make_dir_all(dir)?
+        let oversized = cache_path(dir, "https://example.com/oversized.png")
+        std.sys.Fs.write_atomic(oversized, Vec.filled(MAX_CACHE_BYTES + 1, 1u8))?
+        let keep_name = cache_filename("https://example.com/keep.png")
+        std.sys.Fs.write_atomic(std.path.join(dir, keep_name), [1, 2, 3])?
+        let _ = prune_cache(dir)?
+        let left = std.sys.Fs.list(dir)?
+        assert left.len() == 1
+        assert left[0].name == keep_name
+    }
+}
+
+test "run_cli reuses cache, ignores bad inputs, and prints sorted lines" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let dir = "/cache"
+        std.sys.Fs.make_dir_all(dir)?
+        let u0 = "https://example.com/a.png"
+        let u3 = "HTTPS://EXAMPLE.COM/b.png?size=2"
+        let u4 = "https://example.com/corrupt.png"
+        std.sys.Fs.write_atomic(cache_path(dir, u0), Vec.filled(RGBA_BYTES, 3u8))?
+        std.sys.Fs.write_atomic(cache_path(dir, u3), Vec.filled(RGBA_BYTES, 4u8))?
+        std.sys.Fs.write_atomic(cache_path(dir, u4), Vec.filled(17u64, 5u8))?
+
+        let args: Vec<str> = [
+            dir.clone(),
+            u0.clone(),
+            "",
+            "http://example.com/insecure.png",
+            u3.clone(),
+            u4.clone(),
+            "not a url",
+        ]
+        run_cli(args)?
+        let expected = "0 ${cache_filename(u0)}\n3 ${cache_filename(u3)}\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == expected
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert !cache_valid(cache_path(dir, u4))
+    }
+}

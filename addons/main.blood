@@ -1,0 +1,1772 @@
+namespace addons
+
+@derive(std.Json, std.Eq)
+pub struct Item {
+    key: str = ""
+    title: str = ""
+    r#type: str = ""
+    id: str = ""
+    poster: str = ""
+    description: str = ""
+    year: str = ""
+    source: str = ""
+    index: i64 = -1
+    url: str = ""
+    genres: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct StoredAddon {
+    url: str = ""
+    manifest: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum AddonError {
+    Usage,
+    InvalidUrl,
+    Unsupported,
+    Network,
+    TooLarge,
+    Http,
+    BadJson,
+    InvalidManifest,
+    InvalidInput,
+    Io,
+}
+
+priv struct CatalogEntry {
+    r#type: str
+    id: str
+    supports_search: bool
+    requires_extra: bool
+}
+
+priv struct Manifest {
+    id: str
+    name: str
+    description: str
+    resources: Vec<str>
+    types: Vec<str>
+    id_prefixes: Vec<str>
+    catalogs: Vec<CatalogEntry>
+    raw: str
+}
+
+priv struct Addon {
+    url: str
+    manifest: Manifest
+}
+
+priv struct StreamRow {
+    item: Item
+    score: i64
+    identity: str
+    seq: u64
+}
+
+priv struct HttpResult {
+    status: u64
+    redirect: str
+    body: str
+}
+
+priv struct Magnet {
+    info_hash: str
+    trackers: Vec<str>
+    display_name: str
+}
+
+priv const MAX_MANIFEST: u64 = 1048576u64
+priv const MAX_RESPONSE: u64 = 4194304u64
+
+priv fn error_message(e: AddonError) -> str {
+    match e {
+        .Usage => "usage: bloodstream-addons DIRECTORY ACTION ARG1 ARG2",
+        .InvalidUrl => "invalid add-on URL",
+        .Unsupported => "only HTTPS or localhost HTTP add-on URLs are supported",
+        .Network => "add-on server could not be reached",
+        .TooLarge => "add-on response was too large",
+        .Http => "add-on server returned an error response",
+        .BadJson => "add-on returned invalid JSON",
+        .InvalidManifest => "add-on manifest is invalid",
+        .InvalidInput => "invalid input",
+        .Io => "add-on storage failed",
+    }
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str {
+    s[from..to].clone()
+}
+
+priv fn find_sub(s: str, needle: str) -> Option<u64> {
+    std.text.find_sub_in(s, 0, s.len(), needle)
+}
+
+priv fn last_find(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.rfind(s, needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn rfind_or_end(s: str, needle: str) -> u64 {
+    std.text.rfind(s, needle) ?? s.len()
+}
+
+priv fn trim_slashes_start(s: str) -> str {
+    let i = 0u64
+    loop (k: u64 = 0) {
+        if k >= s.len() { i = k; break }
+        if s.byte(k) != 47u8 { i = k; break }
+        continue(k + 1)
+    }
+    slice_str(s, i, s.len())
+}
+
+// ---- JSON helpers ----
+
+priv fn decode_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_value_bytes(std.bytes.of_str(text), 64)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn v_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn v_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn v_string(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn v_bool(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn v_list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out = Vec.new<std.json.Value>()
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn v_is_object(v: std.json.Value) -> bool {
+    match v { .Object { .. } => true, _ => false }
+}
+
+priv fn obj_text(v: std.json.Value, key: str) -> str {
+    match v_get(v, key) {
+        .Some(x) => v_text(x),
+        .None => "",
+    }
+}
+
+priv fn obj_opt_string(v: std.json.Value, key: str) -> Option<str> {
+    match v_get(v, key) {
+        .Some(x) => v_string(x),
+        .None => .None,
+    }
+}
+
+priv fn obj_strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match v_get(v, key) {
+        .Some(x) => match v_list(x) {
+            .Some(items) => {
+                for item in items {
+                    match v_string(item) {
+                        .Some(s) => out.push(s),
+                        .None => {}
+                    }
+                }
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    out
+}
+
+// ---- URL helpers ----
+
+priv fn is_loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if h.starts_with("[") && h.ends_with("]") && h.len() > 2 {
+        h = slice_str(h, 1, h.len() - 1)
+    }
+    while h.ends_with(".") && h.len() > 1 {
+        h = slice_str(h, 0, h.len() - 1)
+    }
+    if h == "localhost" || h.ends_with(".localhost") { return true }
+    if h.starts_with("127.") { return true }
+    if h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "::ffff:127.0.0.1" { return true }
+    false
+}
+
+priv fn host_from_authority(authority: str) -> str {
+    let host_port = authority.clone()
+    let at = last_find(authority, "@")
+    if at is .Some(pos) {
+        host_port = slice_str(authority, pos + 1, authority.len())
+    }
+    if host_port.starts_with("[") {
+        match find_sub(host_port, "]") {
+            .Some(close) => return slice_str(host_port, 1, close),
+            .None => return host_port.clone(),
+        }
+    }
+    match find_sub(host_port, ":") {
+        .Some(colon) => slice_str(host_port, 0, colon),
+        .None => host_port.clone(),
+    }
+}
+
+priv fn normalize_url(raw: str, append_manifest: bool) -> str fails { AddonError } {
+    let s = raw.trim()
+    if s.len() == 0 { fail .InvalidUrl }
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b <= 32u8 || b == 127u8 { fail .InvalidUrl }
+    }
+
+    let candidate = if std.text.ascii_lower_str(s).starts_with("stremio:") {
+        let rest = trim_slashes_start(slice_str(s, 8, s.len()).trim())
+        if rest.len() == 0 { fail .InvalidUrl }
+        let lower = std.text.ascii_lower_str(rest)
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            rest
+        } else {
+            let slash = find_sub(rest, "/") ?? rest.len()
+            let question = find_sub(rest, "?") ?? rest.len()
+            let auth_end = if slash < question { slash } else { question }
+            let authority = slice_str(rest, 0, auth_end)
+            let host = host_from_authority(authority)
+            let scheme = if is_loopback_host(host) { "http" } else { "https" }
+            "${scheme}://${rest}"
+        }
+    } else {
+        s.clone()
+    }
+
+    let sep = match find_sub(candidate, "://") {
+        .Some(pos) => pos,
+        .None => fail .InvalidUrl,
+    }
+    if sep == 0 { fail .InvalidUrl }
+    let scheme = std.text.ascii_lower_str(slice_str(candidate, 0, sep))
+    if scheme != "https" && scheme != "http" { fail .Unsupported }
+    let rest = slice_str(candidate, sep + 3, candidate.len())
+    let nofrag = match find_sub(rest, "#") {
+        .Some(pos) => slice_str(rest, 0, pos),
+        .None => rest,
+    }
+    if nofrag.len() == 0 { fail .InvalidUrl }
+
+    let slash = find_sub(nofrag, "/") ?? nofrag.len()
+    let question = find_sub(nofrag, "?") ?? nofrag.len()
+    let auth_end = if slash < question { slash } else { question }
+    let authority = slice_str(nofrag, 0, auth_end)
+    if authority.len() == 0 { fail .InvalidUrl }
+    let host = host_from_authority(authority)
+    if host.len() == 0 { fail .InvalidUrl }
+    if scheme == "http" && !is_loopback_host(host) { fail .Unsupported }
+
+    let path = if slash < nofrag.len() && slash < question {
+        slice_str(nofrag, slash, question)
+    } else {
+        ""
+    }
+    let query = if question < nofrag.len() {
+        slice_str(nofrag, question, nofrag.len())
+    } else {
+        ""
+    }
+
+    if append_manifest && (path.len() == 0 || path.ends_with("/")) {
+        let new_path = if path.len() == 0 {
+            "/manifest.json"
+        } else {
+            "${path}manifest.json"
+        }
+        "${scheme}://${authority}${new_path}${query}"
+    } else {
+        "${scheme}://${nofrag}"
+    }
+}
+
+priv fn pct_encode(s: str, allow_colon: bool) -> str {
+    let parts = Vec.new<str>()
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) ||
+            b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || (allow_colon && b == 58u8)
+        if ok {
+            parts.push(std.text.from_utf8_slice([b]) ?? "")
+        } else {
+            let hex = std.text.ascii_upper_str(std.text.fmt_hex_u64(b.to_u64(), 2))
+            parts.push("%${hex}")
+        }
+    }
+    std.text.join(parts, "")
+}
+
+priv fn endpoint_url(manifest_url: str, resource: str, typ: str, identifier: str, extra: str) -> str {
+    let sep = find_sub(manifest_url, "://") ?? 0
+    let rest = slice_str(manifest_url, sep + 3, manifest_url.len())
+    let slash = find_sub(rest, "/") ?? rest.len()
+    let question = find_sub(rest, "?") ?? rest.len()
+    let auth_end = if slash < question { slash } else { question }
+    let authority = slice_str(rest, 0, auth_end)
+    let path = if slash < rest.len() && slash < question {
+        slice_str(rest, slash, question)
+    } else {
+        ""
+    }
+    let query = if question < rest.len() {
+        slice_str(rest, question, rest.len())
+    } else {
+        ""
+    }
+    let base_path = match last_find(path, "/") {
+        .Some(pos) => slice_str(path, 0, pos),
+        .None => "",
+    }
+    let typ_enc = pct_encode(typ, false)
+    let id_enc = pct_encode(identifier, true)
+    let extra_part = if extra.len() > 0 { "/${extra}" } else { "" }
+    let target = "${base_path}/${resource}/${typ_enc}/${id_enc}${extra_part}.json"
+    "${slice_str(manifest_url, 0, sep)}://${authority}${target}${query}"
+}
+
+// ---- Manifest parsing and capabilities ----
+
+priv fn extract_year(s: str) -> str {
+    let n = s.len()
+    if n < 4 { return "" }
+    for i in 0..(n - 3) {
+        let a = std.text.byte(s, i)
+        let b = std.text.byte(s, i + 1)
+        let c = std.text.byte(s, i + 2)
+        let d = std.text.byte(s, i + 3)
+        if a >= 48u8 && a <= 57u8 && b >= 48u8 && b <= 57u8 && c >= 48u8 && c <= 57u8 && d >= 48u8 && d <= 57u8 {
+            let left_ok = i == 0 || !(std.text.byte(s, i - 1) >= 48u8 && std.text.byte(s, i - 1) <= 57u8)
+            let right_ok = i + 4 == n || !(std.text.byte(s, i + 4) >= 48u8 && std.text.byte(s, i + 4) <= 57u8)
+            if left_ok && right_ok { return slice_str(s, i, i + 4) }
+        }
+    }
+    ""
+}
+
+priv fn meta_year(v: std.json.Value) -> str {
+    let y = obj_text(v, "year").trim()
+    if y.len() > 0 { return y.clone() }
+    let ri = obj_text(v, "releaseInfo").trim()
+    if ri.len() > 0 {
+        let e = extract_year(ri)
+        if e.len() > 0 { return e }
+        return ri.clone()
+    }
+    let rel = obj_text(v, "released").trim()
+    if rel.len() > 0 {
+        let e = extract_year(rel)
+        if e.len() > 0 { return e }
+    }
+    ""
+}
+
+priv fn parse_manifest(body: str) -> Option<Manifest> {
+    let root = match decode_json(body) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !v_is_object(root) { return .None }
+    let id = match obj_opt_string(root, "id") { .Some(s) => s, .None => return .None }
+    let name = match obj_opt_string(root, "name") { .Some(s) => s, .None => return .None }
+    if id.len() == 0 || name.len() == 0 { return .None }
+
+    let resources = Vec.new<str>()
+    match v_get(root, "resources") {
+        .Some(rv) => match v_list(rv) {
+            .Some(items) => {
+                for item in items {
+                    match item {
+                        .Str { value } => {
+                            if value.len() > 0 { resources.push(value.clone()) }
+                        },
+                        .Object { .. } => {
+                            let name_s = obj_text(item, "name").trim()
+                            if name_s.len() > 0 { resources.push(name_s.clone()) }
+                        },
+                        _ => {}
+                    }
+                }
+            },
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if resources.len() == 0 { return .None }
+
+    let types = Vec.new<str>()
+    match v_get(root, "types") {
+        .Some(tv) => match v_list(tv) {
+            .Some(items) => {
+                for item in items {
+                    match v_string(item) {
+                        .Some(s) => types.push(std.text.ascii_lower_str(s)),
+                        .None => {}
+                    }
+                }
+            },
+            .None => return .None,
+        },
+        .None => {}
+    }
+
+    let id_prefixes = Vec.new<str>()
+    match v_get(root, "idPrefixes") {
+        .Some(pv) => match v_list(pv) {
+            .Some(items) => {
+                for item in items {
+                    match v_string(item) {
+                        .Some(s) => id_prefixes.push(s),
+                        .None => {}
+                    }
+                }
+            },
+            .None => return .None,
+        },
+        .None => {}
+    }
+
+    let catalogs = Vec.new<CatalogEntry>()
+    match v_get(root, "catalogs") {
+        .Some(cv) => match v_list(cv) {
+            .Some(items) => {
+                for item in items {
+                    if !v_is_object(item) { continue }
+                    let ctype = std.text.ascii_lower_str(obj_text(item, "type"))
+                    let cid = obj_text(item, "id")
+                    if ctype.len() == 0 || cid.len() == 0 { continue }
+                    let supports = false
+                    let need_extra = false
+                    match v_get(item, "extra") {
+                        .Some(ev) => match v_list(ev) {
+                            .Some(extras) => {
+                                for ex in extras {
+                                    if !v_is_object(ex) { continue }
+                                    if std.text.ascii_lower_str(obj_text(ex, "name")) == "search" {
+                                        supports = true
+                                    }
+                                    match v_get(ex, "isRequired") {
+                                        .Some(rq) => if v_bool(rq) { need_extra = true },
+                                        .None => {}
+                                    }
+                                }
+                            },
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                    let extra_supported = obj_strings(item, "extraSupported")
+                    for es in extra_supported {
+                        if std.text.ascii_lower_str(es) == "search" { supports = true }
+                    }
+                    let extra_required = obj_strings(item, "extraRequired")
+                    if extra_required.len() > 0 { need_extra = true }
+                    let cid_lower = std.text.ascii_lower_str(cid)
+                    if cid_lower == "search" || cid_lower.contains("search") { supports = true }
+                    catalogs.push(CatalogEntry {
+                        r#type: ctype,
+                        id: cid,
+                        supports_search: supports,
+                        requires_extra: need_extra,
+                    })
+                }
+            },
+            .None => return .None,
+        },
+        .None => {}
+    }
+
+    .Some(Manifest {
+        id: id,
+        name: name,
+        description: obj_text(root, "description"),
+        resources: resources,
+        types: types,
+        id_prefixes: id_prefixes,
+        catalogs: catalogs,
+        raw: body.clone(),
+    })
+}
+
+priv fn default_cinemeta() -> Addon {
+    let catalogs = Vec.new<CatalogEntry>()
+    catalogs.push(CatalogEntry { r#type: "movie", id: "top", supports_search: true, requires_extra: false })
+    catalogs.push(CatalogEntry { r#type: "series", id: "top", supports_search: true, requires_extra: false })
+    let types = Vec.new<str>()
+    types.push("movie")
+    types.push("series")
+    let resources = Vec.new<str>()
+    resources.push("catalog")
+    resources.push("meta")
+    let prefixes = Vec.new<str>()
+    prefixes.push("tt")
+    Addon {
+        url: "https://v3-cinemeta.strem.io/manifest.json",
+        manifest: Manifest {
+            id: "com.linvo.cinemeta",
+            name: "Cinemeta",
+            description: "The official addon for movie and series catalogs",
+            resources: resources,
+            types: types,
+            id_prefixes: prefixes,
+            catalogs: catalogs,
+            raw: "{}",
+        },
+    }
+}
+
+priv fn vec_contains(xs: Vec<str>, value: str) -> bool {
+    for x in xs {
+        if x == value { return true }
+    }
+    false
+}
+
+priv fn manifest_type_allowed(m: Manifest, typ: str) -> bool {
+    if m.types.len() == 0 { return true }
+    vec_contains(m.types, typ)
+}
+
+priv fn prefix_allowed(m: Manifest, identifier: str) -> bool {
+    if m.id_prefixes.len() == 0 || identifier.len() == 0 { return true }
+    for prefix in m.id_prefixes {
+        if prefix.len() > 0 && identifier.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn supports_resource(m: Manifest, resource: str, typ: str, identifier: str) -> bool {
+    if !manifest_type_allowed(m, typ) { return false }
+    if !vec_contains(m.resources, resource) { return false }
+    prefix_allowed(m, identifier)
+}
+
+priv fn catalog_available(m: Manifest, typ: str) -> bool {
+    if !manifest_type_allowed(m, typ) { return false }
+    vec_contains(m.resources, "catalog")
+}
+
+priv fn select_catalog(m: Manifest, typ: str, searching: bool) -> Option<CatalogEntry> {
+    let first_match: Option<CatalogEntry> = .None
+    for c in m.catalogs {
+        if c.r#type == typ {
+            if searching && c.supports_search {
+                return .Some(c.clone())
+            }
+            if first_match.is_none() {
+                first_match = .Some(c.clone())
+            }
+        }
+    }
+    if searching { return first_match }
+    for c in m.catalogs {
+        if c.r#type == typ && !c.requires_extra {
+            return .Some(c.clone())
+        }
+    }
+    first_match
+}
+
+priv fn source_tag(m: Manifest, url: str) -> str {
+    let hash = std.hash.fnv1a(std.bytes.of_str(url))
+    "${m.id}@${std.text.fmt_hex_u64(hash, 16)}"
+}
+
+priv fn make_key(tag: str, typ: str, identifier: str) -> str {
+    "${tag}:${typ}:${identifier}"
+}
+
+// ---- HTTP via /usr/bin/curl ----
+
+priv fn curl_once(url: str, max_bytes: u64) -> HttpResult needs { std.sys.Process } fails { AddonError } {
+    let lower = std.text.ascii_lower_str(url)
+    let proto = if lower.starts_with("https://") { "=https" } else { "=http" }
+    let args = Vec.new<str>()
+    args.push("-q")
+    args.push("--silent")
+    args.push("--show-error")
+    args.push("--globoff")
+    args.push("--proto")
+    args.push(proto.clone())
+    args.push("--max-redirs")
+    args.push("0")
+    args.push("--connect-timeout")
+    args.push("3")
+    args.push("--max-time")
+    args.push("6")
+    args.push("--max-filesize")
+    args.push("${max_bytes}")
+    args.push("--header")
+    args.push("Accept: application/json")
+    args.push("--user-agent")
+    args.push("BloodstreamAddons/1.0")
+    args.push("--write-out")
+    args.push("\n__BSADDONS_META__\n%{http_code}\n%{redirect_url}")
+    args.push(url.clone())
+
+    let cmd = std.sys.command("/usr/bin/curl")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 9000000000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail .Network }
+    if out.timed_out { fail .Network }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                if code == 63u8 { fail .TooLarge }
+                fail .Network
+            }
+        },
+        _ => fail .Network,
+    }
+
+    let marker = "\n__BSADDONS_META__\n"
+    let pos = std.text.rfind(out.stdout, marker) ?? out.stdout.len()
+    if pos >= out.stdout.len() { fail .BadJson }
+    let body = slice_str(out.stdout, 0, pos)
+    let after = slice_str(out.stdout, pos + marker.len(), out.stdout.len())
+    let lines = after.split("\n")
+    let status = if lines.len() > 0 {
+        std.num.parse_u64(lines[0].trim()) ?? 0u64
+    } else {
+        0u64
+    }
+    let redirect = if lines.len() > 1 {
+        lines[1].trim().clone()
+    } else {
+        ""
+    }
+    if body.len() > max_bytes { fail .TooLarge }
+    HttpResult { status: status, redirect: redirect, body: body }
+}
+
+priv fn http_get(url: str, max_bytes: u64) -> str needs { std.sys.Process } fails { AddonError } {
+    let current = url.clone()
+    loop (hop: u64 = 0) {
+        if hop > 3 { fail .Network }
+        let res = curl_once(current, max_bytes)?
+        if res.status >= 300u64 && res.status < 400u64 && res.redirect.len() > 0 {
+            let next = normalize_url(res.redirect, false)?
+            current = next
+            continue(hop + 1)
+        }
+        if res.status < 200u64 || res.status >= 300u64 { fail .Http }
+        return res.body
+    }
+}
+
+// ---- Persistence ----
+
+priv fn store_path(dir: str) -> str {
+    std.path.join(dir, "addons.json")
+}
+
+priv fn try_create_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } {
+    let d = dir.trim()
+    if d.len() == 0 { return }
+    for i in 1..d.len() {
+        if std.text.byte(d, i) == 47u8 {
+            let prefix = slice_str(d, 0, i)
+            if prefix.len() > 0 && prefix != "/" {
+                let _created = try_create_dir(prefix)
+            }
+        }
+    }
+    let _created = try_create_dir(d)
+}
+
+priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn load_addons(dir: str) -> Vec<Addon> needs { std.sys.Fs } {
+    let text = read_optional_text(store_path(dir)) ?? ""
+    if text.len() == 0 { return [] }
+    let stored: Vec<StoredAddon> = try { std.json.decode<Vec<StoredAddon>>(text)? } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let out = Vec.new<Addon>()
+    for s in stored {
+        if s.url.len() == 0 || s.manifest.len() == 0 { continue }
+        match parse_manifest(s.manifest) {
+            .Some(m) => out.push(Addon { url: s.url.clone(), manifest: m }),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn save_addons(dir: str, addons: Vec<Addon>) -> () needs { std.sys.Fs } fails { AddonError } {
+    let stored = Vec.new<StoredAddon>()
+    for a in addons {
+        stored.push(StoredAddon { url: a.url.clone(), manifest: a.manifest.raw.clone() })
+    }
+    let json = std.json.encode(stored)
+    ensure_dir(dir)
+    try { std.sys.Fs.write_atomic(store_path(dir), std.bytes.of_str(json))? } catch { std.sys.IoError { .. } => fail .Io }
+}
+
+priv fn addon_installed_rows(addons: Vec<Addon>) -> Vec<Item> {
+    let rows = Vec.new<Item>()
+    for a in addons {
+        rows.push(Item {
+            title: a.manifest.name.clone(),
+            description: a.manifest.description.clone(),
+            url: a.url.clone(),
+        })
+    }
+    rows
+}
+
+// ---- Catalog ----
+
+priv fn normalize_catalog_meta(meta: std.json.Value, requested_type: str, tag: str) -> Option<Item> {
+    if !v_is_object(meta) { return .None }
+    let has_type = v_get(meta, "type").is_some()
+    let typ = std.text.ascii_lower_str(obj_text(meta, "type"))
+    if typ.len() == 0 && !has_type {
+        // fall through to requested type
+    } else if typ != "movie" && typ != "series" {
+        return .None
+    }
+    let final_type = if typ.len() == 0 { requested_type.clone() } else { typ }
+    if final_type != "movie" && final_type != "series" { return .None }
+    let id = obj_text(meta, "id").trim()
+    if id.len() == 0 { return .None }
+    let mut_title = obj_text(meta, "name").trim()
+    if mut_title.len() == 0 { mut_title = obj_text(meta, "title").trim() }
+    let mut_poster = obj_text(meta, "poster").trim()
+    if mut_poster.len() == 0 { mut_poster = obj_text(meta, "background").trim() }
+    if mut_poster.len() == 0 { mut_poster = obj_text(meta, "logo").trim() }
+    let mut_desc = obj_text(meta, "description").trim()
+    if mut_desc.len() == 0 { mut_desc = obj_text(meta, "overview").trim() }
+    let year = meta_year(meta)
+    let genres = obj_strings(meta, "genres")
+    if genres.is_empty() { genres = obj_strings(meta, "genre") }
+    .Some(Item {
+        key: make_key(tag, final_type, id),
+        title: mut_title,
+        r#type: final_type,
+        id: id.clone(),
+        poster: mut_poster,
+        description: mut_desc,
+        year: year,
+        genres: genres,
+    })
+}
+
+priv fn catalog_from_addon(c: Addon, typ: str, query: str) -> Vec<Item> needs { std.sys.Process } fails { AddonError } {
+    let catalog = match select_catalog(c.manifest, typ, query.len() > 0) {
+        .Some(x) => x,
+        .None => fail .InvalidInput,
+    }
+    let extra = if query.len() > 0 {
+        "search=${pct_encode(query, false)}"
+    } else {
+        ""
+    }
+    let endpoint = endpoint_url(c.url, "catalog", typ, catalog.id, extra)
+    let body = http_get(endpoint, MAX_RESPONSE)?
+    let root = match decode_json(body) {
+        .Some(v) => v,
+        .None => fail .BadJson,
+    }
+    let metas_value = match v_get(root, "metas") {
+        .Some(v) => v,
+        .None => fail .BadJson,
+    }
+    let metas = match v_list(metas_value) {
+        .Some(xs) => xs,
+        .None => fail .BadJson,
+    }
+    let tag = source_tag(c.manifest, c.url)
+    let out = Vec.new<Item>()
+    for meta in metas {
+        match normalize_catalog_meta(meta, typ, tag) {
+            .Some(item) => out.push(item),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn catalog_action(dir: str, type_arg: str, query_arg: str) -> Vec<Item> needs { std.sys.Fs, std.sys.Process } fails { AddonError } {
+    let typ = std.text.ascii_lower_str(type_arg.trim())
+    if typ != "movie" && typ != "series" { fail .InvalidInput }
+    let query = query_arg.trim()
+    let addons = load_addons(dir)
+    let candidates = Vec.new<Addon>()
+    for a in addons {
+        if catalog_available(a.manifest, typ) && select_catalog(a.manifest, typ, query.len() > 0).is_some() {
+            candidates.push(a.clone())
+        }
+    }
+    if candidates.len() == 0 {
+        candidates.push(default_cinemeta())
+    }
+    let results = Vec.new<Item>()
+    let success = 0u64
+    for c in candidates {
+        let maybe: Option<Vec<Item>> = try { .Some(catalog_from_addon(c, typ, query)?) } catch { AddonError.Usage | AddonError.InvalidUrl | AddonError.Unsupported | AddonError.Network | AddonError.TooLarge | AddonError.Http | AddonError.BadJson | AddonError.InvalidManifest | AddonError.InvalidInput | AddonError.Io => .None }
+        match maybe {
+            .Some(rows) => {
+                success += 1
+                for r in move rows { results.push(r) }
+            },
+            .None => {}
+        }
+    }
+    if success == 0 { fail .Network }
+    results
+}
+
+// ---- Details ----
+
+priv fn normalize_movie_details(meta: std.json.Value, fallback_id: str, tag: str) -> Item {
+    let mid = obj_text(meta, "id").trim()
+    let id = if mid.len() > 0 { mid } else { fallback_id.clone() }
+    let mut_title = obj_text(meta, "name").trim()
+    if mut_title.len() == 0 { mut_title = obj_text(meta, "title").trim() }
+    let mut_poster = obj_text(meta, "poster").trim()
+    if mut_poster.len() == 0 { mut_poster = obj_text(meta, "background").trim() }
+    let mut_desc = obj_text(meta, "description").trim()
+    if mut_desc.len() == 0 { mut_desc = obj_text(meta, "overview").trim() }
+    Item {
+        key: make_key(tag, "movie", id),
+        title: mut_title,
+        r#type: "movie",
+        id: id.clone(),
+        poster: mut_poster,
+        description: mut_desc,
+        year: meta_year(meta),
+    }
+}
+
+priv fn normalize_episode(video: std.json.Value, meta: std.json.Value, tag: str) -> Option<Item> {
+    if !v_is_object(video) { return .None }
+    let id = obj_text(video, "id").trim()
+    if id.len() == 0 { return .None }
+    let meta_title = obj_text(meta, "name").trim()
+    let meta_poster = obj_text(meta, "poster").trim()
+    let meta_desc = obj_text(meta, "description").trim()
+    if meta_desc.len() == 0 { meta_desc = obj_text(meta, "overview").trim() }
+    let mut_title = obj_text(video, "title").trim()
+    if mut_title.len() == 0 { mut_title = obj_text(video, "name").trim() }
+    if mut_title.len() == 0 { mut_title = meta_title }
+    let season = obj_text(video, "season")
+    let episode = obj_text(video, "episode")
+    if !season.is_empty() && !episode.is_empty() {
+        mut_title = "S${season} E${episode}   ·   $mut_title"
+    }
+    let mut_poster = obj_text(video, "thumbnail").trim()
+    if mut_poster.len() == 0 { mut_poster = obj_text(video, "poster").trim() }
+    if mut_poster.len() == 0 { mut_poster = meta_poster }
+    let mut_desc = obj_text(video, "overview").trim()
+    if mut_desc.len() == 0 { mut_desc = obj_text(video, "description").trim() }
+    if mut_desc.len() == 0 { mut_desc = meta_desc }
+    let mut_year = obj_text(video, "year").trim()
+    if mut_year.len() == 0 {
+        let rel = obj_text(video, "released").trim()
+        let air = if rel.len() > 0 { rel } else { obj_text(video, "airDate").trim() }
+        if air.len() > 0 {
+            let e = extract_year(air)
+            if e.len() > 0 { mut_year = e } else { mut_year = air.clone() }
+        }
+    }
+    if mut_year.len() == 0 { mut_year = meta_year(meta) }
+    .Some(Item {
+        key: make_key(tag, "series", id),
+        title: mut_title,
+        r#type: "series",
+        id: id.clone(),
+        poster: mut_poster,
+        description: mut_desc,
+        year: mut_year,
+    })
+}
+
+priv struct MetaResult {
+    meta: std.json.Value
+    tag: str
+}
+
+priv struct CalendarRow {
+    item: Item
+    day: i64
+    seq: u64
+}
+
+priv fn fetch_meta(dir: str, typ: str, ident: str) -> MetaResult needs { std.sys.Fs, std.sys.Process } fails { AddonError } {
+    let addons = load_addons(dir)
+    let chosen: Option<Addon> = .None
+    for a in addons {
+        if chosen.is_none() && supports_resource(a.manifest, "meta", typ, ident) {
+            chosen = .Some(a.clone())
+        }
+    }
+    let selected = chosen ?? default_cinemeta()
+    let endpoint = endpoint_url(selected.url, "meta", typ, ident, "")
+    let body = http_get(endpoint, MAX_RESPONSE)?
+    let root = match decode_json(body) {
+        .Some(v) => v,
+        .None => fail .BadJson,
+    }
+    let meta = match v_get(root, "meta") {
+        .Some(m) => if v_is_object(m) { m } else { fail .BadJson },
+        .None => {
+            if v_is_object(root) && v_get(root, "id").is_some() && v_get(root, "name").is_some() {
+                root
+            } else {
+                fail .BadJson
+            }
+        },
+    }
+    let tag = source_tag(selected.manifest, selected.url)
+    MetaResult { meta: meta, tag: tag }
+}
+
+priv fn details_action(dir: str, type_arg: str, id_arg: str) -> Vec<Item> needs { std.sys.Fs, std.sys.Process } fails { AddonError } {
+    let typ = std.text.ascii_lower_str(type_arg.trim())
+    if typ != "movie" && typ != "series" { fail .InvalidInput }
+    let ident = id_arg.trim()
+    if ident.len() == 0 { fail .InvalidInput }
+    let fetched = fetch_meta(dir, typ, ident)?
+    if typ == "movie" {
+        let out = Vec.new<Item>()
+        out.push(normalize_movie_details(fetched.meta, ident, fetched.tag))
+        return out
+    }
+    let out = Vec.new<Item>()
+    match v_get(fetched.meta, "videos") {
+        .Some(vv) => match v_list(vv) {
+            .Some(videos) => {
+                for v in videos {
+                    match normalize_episode(v, fetched.meta, fetched.tag) {
+                        .Some(ep) => out.push(ep),
+                        .None => {}
+                    }
+                }
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    out
+}
+
+// ---- Calendar ----
+
+priv fn parse_iso_date(raw: str) -> Option<std.time.Date> {
+    let s = raw.trim()
+    if s.len() < 10 { return .None }
+    if s.len() > 10 {
+        let b = s.byte(10)
+        if b != 84u8 && b != 116u8 && b != 32u8 { return .None }
+    }
+    let date_part = slice_str(s, 0, 10)
+    try { .Some(std.time.parse_date(date_part)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn video_episode_date(video: std.json.Value) -> Option<std.time.Date> {
+    let rel = obj_text(video, "released")
+    match parse_iso_date(rel) {
+        .Some(d) => return .Some(d),
+        .None => {}
+    }
+    let air = obj_text(video, "airDate")
+    parse_iso_date(air)
+}
+
+priv fn today_utc_date() -> std.time.Date needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    let formatted = std.time.format_datetime_utc(std.time.utc(stamp))
+    parse_iso_date(formatted) ?? std.time.civil_from_days(0)
+}
+
+priv fn calendar_row(video: std.json.Value, meta: std.json.Value, series_title: str, fallback_poster: str, tag: str, min_day: i64, seq: u64) -> Option<CalendarRow> {
+    let date = match video_episode_date(video) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let day = std.time.days_from_civil(date)
+    if day < min_day { return .None }
+    let base = match normalize_episode(video, meta, tag) {
+        .Some(item) => item,
+        .None => return .None,
+    }
+    let season = obj_text(video, "season").trim()
+    let episode = obj_text(video, "episode").trim()
+    let mut_ep_title = obj_text(video, "title").trim()
+    if mut_ep_title.len() == 0 { mut_ep_title = obj_text(video, "name").trim() }
+    let parts = Vec.new<str>()
+    if series_title.len() > 0 { parts.push(series_title.clone()) }
+    if season.len() > 0 && episode.len() > 0 {
+        parts.push("S${season} E${episode}")
+    }
+    if mut_ep_title.len() > 0 { parts.push(mut_ep_title.clone()) }
+    let mut_title = std.text.join(parts, "   ·   ")
+    let title = if mut_title.len() > 0 { mut_title } else { base.title.clone() }
+    let poster = if base.poster.len() > 0 { base.poster } else { fallback_poster.clone() }
+    let date_text = std.time.format_date(date)
+    .Some(CalendarRow {
+        item: Item {
+            key: base.key,
+            title: title,
+            r#type: "series",
+            id: base.id,
+            poster: poster,
+            description: base.description,
+            year: date_text,
+        },
+        day: day,
+        seq: seq,
+    })
+}
+
+priv fn calendar_action(dir: str, input: str) -> Vec<Item> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AddonError } {
+    let favorites: Vec<Item> = try { std.json.decode<Vec<Item>>(input)? } catch { std.json.Bad { .. } => fail .InvalidInput }
+    let today = today_utc_date()
+    let min_day = std.time.days_from_civil(today) - 14i64
+    let rows = Vec.new<CalendarRow>()
+    let seen = Vec.new<str>()
+    let attempts = 0u64
+    let success = 0u64
+    let seq = 0u64
+    for fav in favorites {
+        if attempts >= 16u64 { break }
+        let typ = std.text.ascii_lower_str(fav.r#type.trim())
+        if typ != "series" { continue }
+        let ident = fav.id.trim().clone()
+        if ident.len() == 0 || seen.contains(ident) { continue }
+        seen.push(ident.clone())
+        attempts += 1
+        let maybe: Option<MetaResult> = try { .Some(fetch_meta(dir, "series", ident)?) } catch { AddonError.Usage | AddonError.InvalidUrl | AddonError.Unsupported | AddonError.Network | AddonError.TooLarge | AddonError.Http | AddonError.BadJson | AddonError.InvalidManifest | AddonError.InvalidInput | AddonError.Io => .None }
+        match maybe {
+            .Some(fetched) => {
+                success += 1
+                let meta_title = obj_text(fetched.meta, "name").trim()
+                let series_title = if meta_title.len() > 0 { meta_title.clone() } else { fav.title.trim().clone() }
+                match v_get(fetched.meta, "videos") {
+                    .Some(vv) => match v_list(vv) {
+                        .Some(videos) => {
+                            for v in videos {
+                                match calendar_row(v, fetched.meta, series_title, fav.poster, fetched.tag, min_day, seq) {
+                                    .Some(row) => {
+                                        rows.push(row)
+                                        seq += 1
+                                    },
+                                    .None => {}
+                                }
+                            }
+                        },
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
+    if attempts > 0u64 && success == 0u64 { fail .Network }
+    rows.sort_by { a, b => if a.day < b.day {
+        .Less
+    } else if a.day > b.day {
+        .Greater
+    } else if a.seq < b.seq {
+        .Less
+    } else if a.seq > b.seq {
+        .Greater
+    } else {
+        .Equal
+    } }
+    let results = Vec.new<Item>()
+    for row in move rows { results.push(row.item) }
+    results
+}
+
+// ---- Streams ----
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return b.to_i32() - 48 }
+    if b >= 97u8 && b <= 102u8 { return b.to_i32() - 87 }
+    if b >= 65u8 && b <= 70u8 { return b.to_i32() - 55 }
+    -1
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= s.len() { break }
+        let b = std.text.byte(s, i)
+        if b == 37u8 && i + 2 < s.len() {
+            let h1 = hex_val(std.text.byte(s, i + 1))
+            let h2 = hex_val(std.text.byte(s, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                out.push_byte(((h1 * 16 + h2).to_u64()).to_u8())
+                continue(i + 3)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn normalize_infohash(raw: str) -> Option<str> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.len() == 40 {
+        for i in 0..s.len() {
+            if hex_val(std.text.byte(s, i)) < 0 { return .None }
+        }
+        return .Some(s)
+    }
+    if s.len() == 32 {
+        let out = std.bytes.Bytes.new()
+        let buffer = 0u32
+        let bits = 0u32
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            let upper = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+            let val: i32 = if upper >= 65u8 && upper <= 90u8 {
+                upper.to_i32() - 65
+            } else if upper >= 50u8 && upper <= 55u8 {
+                upper.to_i32() - 50 + 26
+            } else {
+                -1
+            }
+            if val < 0 { return .None }
+            buffer = (buffer << 5) | val.to_u32()
+            bits += 5u32
+            if bits >= 8u32 {
+                bits -= 8u32
+                out.push_byte(((buffer >> bits) & 255u32).to_u8())
+                buffer = buffer & ((1u32 << bits) - 1u32)
+            }
+        }
+        if out.len() != 20u64 { return .None }
+        let hex_parts = Vec.new<str>()
+        for i in 0..out.len() {
+            let b = out.view_of()[i]
+            hex_parts.push(std.text.fmt_hex_u64(b.to_u64(), 2))
+        }
+        return .Some(std.text.join(hex_parts, ""))
+    }
+    .None
+}
+
+priv fn parse_magnet(magnet: str) -> Option<Magnet> {
+    let qpos = match find_sub(magnet, "?") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let query = slice_str(magnet, qpos + 1, magnet.len())
+    let info_hash = ""
+    let display_name = ""
+    let trackers = Vec.new<str>()
+    for part in query.split("&") {
+        if part.len() == 0 { continue }
+        let eq = find_sub(part, "=")
+        let key = match eq {
+            .Some(p) => slice_str(part, 0, p),
+            .None => part.clone(),
+        }
+        let value_raw = match eq {
+            .Some(p) => slice_str(part, p + 1, part.len()),
+            .None => "",
+        }
+        let value = percent_decode(value_raw)
+        let lower_key = std.text.ascii_lower_str(key)
+        if lower_key == "xt" && info_hash.len() == 0 {
+            if std.text.ascii_lower_str(value).starts_with("urn:btih:") {
+                let candidate = normalize_infohash(slice_str(value, 9, value.len()))
+                match candidate {
+                    .Some(h) => info_hash = h,
+                    .None => {}
+                }
+            }
+        } else if lower_key == "dn" && display_name.len() == 0 {
+            display_name = value.clone()
+        } else if lower_key == "tr" {
+            if value.len() > 0 && !trackers.contains(value) {
+                trackers.push(value)
+            }
+        }
+    }
+    if info_hash.len() == 0 { return .None }
+    .Some(Magnet { info_hash: info_hash, trackers: trackers, display_name: display_name })
+}
+
+priv fn append_unique(mut xs: Vec<str>, value: str) {
+    if value.len() > 0 && !xs.contains(value) {
+        xs.push(value.clone())
+    }
+}
+
+priv fn magnet_from_hash(info_hash: str, sources: Vec<str>) -> str {
+    let m = "magnet:?xt=urn:btih:${info_hash}"
+    for source in sources {
+        let tracker = if source.starts_with("tracker:") {
+            slice_str(source, 8, source.len())
+        } else {
+            source.clone()
+        }
+        if tracker.len() > 0 {
+            m.push("&tr=")
+            m.push(pct_encode(tracker, false))
+        }
+    }
+    m
+}
+
+priv fn stream_index(raw: std.json.Value) -> i64 {
+    let v: Option<std.json.Value> = match v_get(raw, "fileIdx") {
+        .Some(x) => Option.Some(x),
+        .None => v_get(raw, "fileIndex"),
+    }
+    match v {
+        .Some(x) => match x {
+            .Number { value } => std.num.parse_i64(value.text.trim()) ?? -1i64,
+            .Str { value } => std.num.parse_i64(value.trim()) ?? -1i64,
+            _ => -1i64,
+        },
+        .None => -1i64,
+    }
+}
+
+priv fn quality_score(raw: std.json.Value) -> i64 {
+    let parts = Vec.new<str>()
+    let name = obj_text(raw, "name").trim()
+    if name.len() > 0 { parts.push(name) }
+    let title = obj_text(raw, "title").trim()
+    if title.len() > 0 { parts.push(title) }
+    let desc = obj_text(raw, "description").trim()
+    if desc.len() > 0 { parts.push(desc) }
+    let quality = obj_text(raw, "quality").trim()
+    if quality.len() > 0 { parts.push(quality) }
+    let resolution = obj_text(raw, "resolution").trim()
+    if resolution.len() > 0 { parts.push(resolution) }
+    match v_get(raw, "behaviorHints") {
+        .Some(bh) => {
+            let filename = obj_text(bh, "filename").trim()
+            if filename.len() > 0 { parts.push(filename) }
+        },
+        .None => {}
+    }
+    let text = std.text.ascii_lower_str(std.text.join(parts, " "))
+    let res = 0i64
+    if res == 0 && (text.contains("4320p") || text.contains("8k")) { res = 4320 }
+    if res == 0 && (text.contains("2160p") || text.contains("4k") || text.contains("uhd")) { res = 2160 }
+    if res == 0 && (text.contains("1440p") || text.contains("2k")) { res = 1440 }
+    if res == 0 && (text.contains("1080p") || text.contains("1080i") || text.contains("fullhd") || text.contains("full hd") || text.contains("fhd")) { res = 1080 }
+    if res == 0 && (text.contains("720p") || text.contains("720i")) { res = 720 }
+    if res == 0 && text.contains("576p") { res = 576 }
+    if res == 0 && (text.contains("480p") || text.contains("sd")) { res = 480 }
+    if res == 0 && text.contains("360p") { res = 360 }
+    if res == 0 && text.contains("240p") { res = 240 }
+    if res == 0 && text.contains("144p") { res = 144 }
+    if res == 0 && text.contains("hd") { res = 720 }
+    if res == 0 && text.contains("cam") { res = 1 }
+    let score = res * 1000i64
+    if text.contains("hdr") { score += 100i64 }
+    if text.contains("bluray") || text.contains("blu-ray") || text.contains("remux") {
+        score += 50i64
+    } else if text.contains("web-dl") || text.contains("webdl") || text.contains("webrip") || text.contains("web rip") {
+        score += 20i64
+    }
+    score
+}
+
+priv fn normalize_stream(raw: std.json.Value, tag: str) -> Option<StreamRow> {
+    if !v_is_object(raw) { return .None }
+    let raw_url = obj_text(raw, "url").trim()
+    let lower = std.text.ascii_lower_str(raw_url)
+    let source = ""
+    let info_hash = ""
+    let display_name = ""
+    let torrent = false
+    let source_list = Vec.new<str>()
+    let raw_sources = obj_strings(raw, "sources")
+
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        for i in 0..raw_url.len() {
+            if std.text.byte(raw_url, i) <= 32u8 { return .None }
+        }
+        let scheme_len = if lower.starts_with("https://") { 8u64 } else { 7u64 }
+        if raw_url.len() <= scheme_len { return .None }
+        let after = slice_str(raw_url, scheme_len, raw_url.len())
+        let slash = find_sub(after, "/") ?? after.len()
+        let question = find_sub(after, "?") ?? after.len()
+        let end = if slash < question { slash } else { question }
+        if end == 0 { return .None }
+        source = raw_url
+    } else if lower.starts_with("magnet:") {
+        match parse_magnet(raw_url) {
+            .Some(m) => {
+                info_hash = m.info_hash
+                display_name = m.display_name
+                source = raw_url
+                torrent = true
+                for s in raw_sources { append_unique(mut source_list, s) }
+                for tr in m.trackers { append_unique(mut source_list, tr) }
+            },
+            .None => {}
+        }
+    }
+    if source.len() == 0 {
+        let raw_hash = obj_text(raw, "infoHash").trim()
+        if raw_hash.len() == 0 { return .None }
+        match normalize_infohash(raw_hash) {
+            .Some(h) => {
+                info_hash = h
+                torrent = true
+                for s in raw_sources { append_unique(mut source_list, s) }
+                source = magnet_from_hash(info_hash, source_list)
+            },
+            .None => return .None,
+        }
+    }
+
+    let index = if torrent { stream_index(raw) } else { -1i64 }
+    let name = obj_text(raw, "name").trim()
+    let stream_title = obj_text(raw, "title").trim()
+    let raw_desc = obj_text(raw, "description").trim()
+    let title = if name.len() > 0 {
+        name.clone()
+    } else if stream_title.len() > 0 {
+        stream_title.clone()
+    } else if display_name.len() > 0 {
+        display_name.clone()
+    } else {
+        "Stream"
+    }
+    let description = if raw_desc.len() > 0 {
+        raw_desc.clone()
+    } else if stream_title.len() > 0 {
+        stream_title.clone()
+    } else if name.len() > 0 {
+        name.clone()
+    } else if torrent {
+        if display_name.len() > 0 { display_name.clone() } else { info_hash.clone() }
+    } else {
+        source.clone()
+    }
+    let identity = if torrent {
+        "torrent\n${info_hash}\n${index}"
+    } else {
+        "direct\n${source}"
+    }
+    let key = "stream-${std.text.fmt_hex_u64(std.hash.fnv1a(std.bytes.of_str("${tag}\n${identity}")), 16)}"
+    let item = Item {
+        key: key,
+        title: title,
+        description: description,
+        source: source,
+        index: index,
+    }
+    .Some(StreamRow { item: item, score: quality_score(raw), identity: identity, seq: 0u64 })
+}
+
+priv fn streams_from_addon(c: Addon, typ: str, identifier: str) -> Vec<StreamRow> needs { std.sys.Process } fails { AddonError } {
+    let endpoint = endpoint_url(c.url, "stream", typ, identifier, "")
+    let body = http_get(endpoint, MAX_RESPONSE)?
+    let root = match decode_json(body) {
+        .Some(v) => v,
+        .None => fail .BadJson,
+    }
+    let streams_value = match v_get(root, "streams") {
+        .Some(v) => v,
+        .None => fail .BadJson,
+    }
+    let streams = match v_list(streams_value) {
+        .Some(xs) => xs,
+        .None => fail .BadJson,
+    }
+    let tag = source_tag(c.manifest, c.url)
+    let out = Vec.new<StreamRow>()
+    for raw in streams {
+        match normalize_stream(raw, tag) {
+            .Some(row) => out.push(row),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn streams_action(dir: str, type_arg: str, id_arg: str) -> Vec<Item> needs { std.sys.Fs, std.sys.Process } fails { AddonError } {
+    let typ = std.text.ascii_lower_str(type_arg.trim())
+    if typ != "movie" && typ != "series" { fail .InvalidInput }
+    let ident = id_arg.trim()
+    if ident.len() == 0 { fail .InvalidInput }
+    let addons = load_addons(dir)
+    let candidates = Vec.new<Addon>()
+    for a in addons {
+        if supports_resource(a.manifest, "stream", typ, ident) {
+            candidates.push(a.clone())
+        }
+    }
+    if candidates.len() == 0 { return [] }
+
+    let rows = Vec.new<StreamRow>()
+    let success = 0u64
+    let seq = 0u64
+    for c in candidates {
+        let maybe: Option<Vec<StreamRow>> = try { .Some(streams_from_addon(c, typ, ident)?) } catch { AddonError.Usage | AddonError.InvalidUrl | AddonError.Unsupported | AddonError.Network | AddonError.TooLarge | AddonError.Http | AddonError.BadJson | AddonError.InvalidManifest | AddonError.InvalidInput | AddonError.Io => .None }
+        match maybe {
+            .Some(found) => {
+                success += 1
+                for r in move found {
+                    rows.push(StreamRow { item: r.item, score: r.score, identity: r.identity, seq: seq })
+                    seq += 1
+                }
+            },
+            .None => {}
+        }
+    }
+    if success == 0 { fail .Network }
+    rows.sort_by { a, b => if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else if a.seq < b.seq {
+        .Less
+    } else if a.seq > b.seq {
+        .Greater
+    } else {
+        .Equal
+    } }
+    let results = Vec.new<Item>()
+    let seen = Vec.new<str>()
+    for row in move rows {
+        if !seen.contains(row.identity) {
+            seen.push(row.identity)
+            results.push(row.item)
+        }
+    }
+    results
+}
+
+// ---- Subtitles ----
+
+priv const MAX_SUBTITLES: u64 = 100u64
+
+priv fn clean_subtitle_text(raw: str) -> Option<str> {
+    for i in 0..raw.len() {
+        let b = std.text.byte(raw, i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    .Some(raw.trim().clone())
+}
+
+priv fn validate_subtitle_url(raw: str) -> Option<str> {
+    if raw.len() == 0 { return .None }
+    for i in 0..raw.len() {
+        let b = std.text.byte(raw, i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 || b == 34u8 || b == 60u8 || b == 62u8 {
+            return .None
+        }
+    }
+    let lower = std.text.ascii_lower_str(raw)
+    if !lower.starts_with("https://") { return .None }
+    let rest = slice_str(raw, 8, raw.len())
+    if rest.len() == 0 { return .None }
+    let slash = find_sub(rest, "/") ?? rest.len()
+    let question = find_sub(rest, "?") ?? rest.len()
+    let hashed = find_sub(rest, "#") ?? rest.len()
+    let end = std.num.min(std.num.min(slash, question), hashed)
+    let authority = slice_str(rest, 0, end)
+    if authority.len() == 0 || authority.ends_with(":") { return .None }
+    if find_sub(authority, "@").is_some() { return .None }
+    let host = host_from_authority(authority)
+    if host.len() == 0 { return .None }
+    let host_lower = std.text.ascii_lower_str(host)
+    if is_loopback_host(host_lower) || host_lower == "0.0.0.0" || host_lower == "::" {
+        return .None
+    }
+    .Some(raw.clone())
+}
+
+priv fn subtitle_title(lang: str, name: str, provider: str) -> str {
+    let parts = Vec.new<str>()
+    if lang.len() > 0 { parts.push(lang.clone()) }
+    if name.len() > 0 && name != lang { parts.push(name.clone()) }
+    let label = std.text.join(parts, " - ")
+    if provider.len() > 0 {
+        if label.len() > 0 { return "${label} (${provider})" }
+        return provider.clone()
+    }
+    if label.len() > 0 { return label }
+    "Subtitle"
+}
+
+priv fn optional_subtitle_text(raw: std.json.Value, key: str) -> Option<Option<str>> {
+    match v_get(raw, key) {
+        .Some(v) => {
+            let s = match v_string(v) {
+                .Some(x) => x,
+                .None => return .Some(.None),
+            }
+            match clean_subtitle_text(s) {
+                .Some(clean) => .Some(.Some(clean)),
+                .None => .Some(.None),
+            }
+        },
+        .None => .Some(.None),
+    }
+}
+
+priv fn normalize_subtitle(raw: std.json.Value, tag: str, provider: str) -> Option<Item> {
+    if !v_is_object(raw) { return .None }
+    let url_value = match v_get(raw, "url") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let raw_url = match v_string(url_value) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let source = match validate_subtitle_url(raw_url) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let lang = if v_get(raw, "lang").is_some() {
+        match optional_subtitle_text(raw, "lang") {
+            .Some(.Some(s)) => s,
+            _ => return .None,
+        }
+    } else {
+        ""
+    }
+    let name = if v_get(raw, "name").is_some() {
+        match optional_subtitle_text(raw, "name") {
+            .Some(.Some(s)) => s,
+            _ => return .None,
+        }
+    } else {
+        ""
+    }
+    if lang.len() == 0 && name.len() == 0 { return .None }
+    let provider_clean = match clean_subtitle_text(provider) {
+        .Some(s) => s,
+        .None => "",
+    }
+    let title = subtitle_title(lang, name, provider_clean)
+    let key = "subtitle-${std.text.fmt_hex_u64(std.hash.fnv1a(std.bytes.of_str("${tag}\n${source}")), 16)}"
+    .Some(Item {
+        key: key,
+        title: title,
+        source: source,
+    })
+}
+
+priv fn subtitles_from_body(body: str, tag: str, provider: str) -> Option<Vec<Item>> {
+    let root = match decode_json(body) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let subtitles_value = match v_get(root, "subtitles") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let subtitles = match v_list(subtitles_value) {
+        .Some(xs) => xs,
+        .None => return .None,
+    }
+    let out = Vec.new<Item>()
+    let seen = Vec.new<str>()
+    for raw in subtitles {
+        if out.len() >= MAX_SUBTITLES { break }
+        match normalize_subtitle(raw, tag, provider) {
+            .Some(item) => {
+                if !seen.contains(item.source) {
+                    seen.push(item.source.clone())
+                    out.push(item)
+                }
+            },
+            .None => {}
+        }
+    }
+    .Some(out)
+}
+
+priv fn subtitles_from_addon(c: Addon, typ: str, identifier: str) -> Vec<Item> needs { std.sys.Process } fails { AddonError } {
+    let endpoint = endpoint_url(c.url, "subtitles", typ, identifier, "")
+    let body = http_get(endpoint, MAX_RESPONSE)?
+    match subtitles_from_body(body, source_tag(c.manifest, c.url), c.manifest.name) {
+        .Some(items) => items,
+        .None => fail .BadJson,
+    }
+}
+
+priv fn subtitles_action(dir: str, type_arg: str, id_arg: str) -> Vec<Item> needs { std.sys.Fs, std.sys.Process } fails { AddonError } {
+    let typ = std.text.ascii_lower_str(type_arg.trim())
+    if typ != "movie" && typ != "series" { fail .InvalidInput }
+    let ident = id_arg.trim()
+    if ident.len() == 0 { fail .InvalidInput }
+    let addons = load_addons(dir)
+    let candidates = Vec.new<Addon>()
+    for a in addons {
+        if supports_resource(a.manifest, "subtitles", typ, ident) {
+            candidates.push(a.clone())
+        }
+    }
+    if candidates.len() == 0 { return [] }
+
+    let results = Vec.new<Item>()
+    let seen = Vec.new<str>()
+    let success = 0u64
+    for c in candidates {
+        if results.len() >= MAX_SUBTITLES { break }
+        let maybe: Option<Vec<Item>> = try { .Some(subtitles_from_addon(c, typ, ident)?) } catch { AddonError.Usage | AddonError.InvalidUrl | AddonError.Unsupported | AddonError.Network | AddonError.TooLarge | AddonError.Http | AddonError.BadJson | AddonError.InvalidManifest | AddonError.InvalidInput | AddonError.Io => .None }
+        match maybe {
+            .Some(found) => {
+                success += 1
+                for item in move found {
+                    if results.len() >= MAX_SUBTITLES { break }
+                    if !seen.contains(item.source) {
+                        seen.push(item.source.clone())
+                        results.push(item)
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    if success == 0 { fail .Network }
+    results
+}
+
+// ---- Action dispatch and CLI ----
+
+pub fn execute(dir: str, action: str, arg1: str, arg2: str) -> Result<Vec<Item>, AddonError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let act = std.text.ascii_lower_str(action.trim())
+    try {
+        if act == "installed" {
+            .Ok(addon_installed_rows(load_addons(dir)))
+        } else if act == "install" {
+            let u = normalize_url(arg1, true)?
+            ensure_dir(dir)
+            let body = http_get(u, MAX_MANIFEST)?
+            let manifest = match parse_manifest(body) {
+                .Some(m) => m,
+                .None => fail AddonError.InvalidManifest,
+            }
+            let addons = load_addons(dir)
+            let next = Vec.new<Addon>()
+            let replaced = false
+            for a in move addons {
+                if a.url == u {
+                    next.push(Addon { url: u.clone(), manifest: manifest.clone() })
+                    replaced = true
+                } else {
+                    next.push(a)
+                }
+            }
+            if !replaced {
+                next.push(Addon { url: u.clone(), manifest: manifest.clone() })
+            }
+            save_addons(dir, next)?
+            .Ok(addon_installed_rows(next))
+        } else if act == "remove" {
+            let target = try { normalize_url(arg1, true)? } catch { AddonError.Usage | AddonError.InvalidUrl | AddonError.Unsupported | AddonError.Network | AddonError.TooLarge | AddonError.Http | AddonError.BadJson | AddonError.InvalidManifest | AddonError.InvalidInput | AddonError.Io => arg1.trim().clone() }
+            let addons = load_addons(dir)
+            let next = Vec.new<Addon>()
+            for a in move addons {
+                if a.url != target && a.url != arg1.trim() {
+                    next.push(a)
+                }
+            }
+            save_addons(dir, next)?
+            .Ok(addon_installed_rows(next))
+        } else if act == "catalog" {
+            .Ok(catalog_action(dir, arg1, arg2)?)
+        } else if act == "details" {
+            .Ok(details_action(dir, arg1, arg2)?)
+        } else if act == "calendar" {
+            .Ok(calendar_action(dir, arg1)?)
+        } else if act == "streams" {
+            .Ok(streams_action(dir, arg1, arg2)?)
+        } else if act == "subtitles" {
+            .Ok(subtitles_action(dir, arg1, arg2)?)
+        } else {
+            fail AddonError.Usage
+        }
+    } catch {
+        AddonError.Usage => .Err(AddonError.Usage),
+        AddonError.InvalidUrl => .Err(AddonError.InvalidUrl),
+        AddonError.Unsupported => .Err(AddonError.Unsupported),
+        AddonError.Network => .Err(AddonError.Network),
+        AddonError.TooLarge => .Err(AddonError.TooLarge),
+        AddonError.Http => .Err(AddonError.Http),
+        AddonError.BadJson => .Err(AddonError.BadJson),
+        AddonError.InvalidManifest => .Err(AddonError.InvalidManifest),
+        AddonError.InvalidInput => .Err(AddonError.InvalidInput),
+        AddonError.Io => .Err(AddonError.Io),
+    }
+}
+
+fn write_rows(rows: Vec<Item>) -> bool needs { std.sys.Stdio } {
+    let encoded = std.json.encode(rows)
+    try { std.sys.Stdio.write_out("${encoded}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln(error_message(AddonError.Usage))
+        return 1u8
+    }
+    let dir = args[0].clone()
+    let action = args[1].clone()
+    let arg1 = if args.len() > 2 { args[2].clone() } else { "" }
+    let arg2 = if args.len() > 3 { args[3].clone() } else { "" }
+    match execute(dir, action, arg1, arg2) {
+        .Ok(rows) => if write_rows(rows) { 0u8 } else { 1u8 },
+        .Err(e) => {
+            std.sys.Stdio.eprintln(error_message(e))
+            1u8
+        },
+    }
+}

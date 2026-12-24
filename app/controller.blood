@@ -1,0 +1,290 @@
+namespace app
+
+pub bundle Services = { std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host }
+
+pub linear struct Runtime {
+    pub bin: str
+    pub root: str
+    pub cache: str
+    pub db: str
+    pub fetch: Child = Child {}
+    pub posters: Child = Child {}
+    pub player: Child = Child {}
+    pub response: str = ""
+    pub session: Session = Session {}
+    pub auto_next: bool = false
+    pub headless: bool = false
+}
+
+pub fn shutdown(move rt: Runtime) needs { std.sys.Process } {
+    let Runtime { fetch, posters, player, .. } = move rt
+    close_child(move fetch)
+    close_child(move posters)
+    close_child(move player)
+}
+
+priv fn launch(mut target: Child, exe: str, args: Vec<str>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut target, start_child(exe, args))
+    close_child(move old)
+}
+
+priv fn saved_card(item: Item, saved: Option<Record>) -> Card {
+    let card = Card { caption: short(item.year, 14) }
+    if saved is .Some(rec) {
+        card.saved = rec.favorite
+        if rec.finished { card.caption = "Watched" }
+        else if rec.position > 0 {
+            card.caption = "Resume  ${clock(rec.position)}"
+            if rec.duration > 0 { card.percent = std.num.min(rec.position, rec.duration) * 100 / rec.duration }
+        }
+    }
+    card
+}
+
+priv fn clear_cards(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
+    stop_child(mut rt.posters)
+    for card in s.cards {
+        if card.image.raw != 0 { sh.release_image(card.image) }
+    }
+    s.cards.clear()
+    s.revision += 1
+}
+
+priv fn show(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
+    clear_cards(mut s, mut rt, mut sh)
+    if s.page.offset >= s.page.items.len() { s.page.offset = 0 }
+    let args: Vec<str> = ["${rt.cache}/Posters"]
+    let any = false
+    if s.page.items.is_empty() { return }
+    let library = library_list(rt.db, "all", "")
+    for i in s.page.offset..std.num.min(s.page.items.len(), s.page.offset + BATCH) {
+        let item = s.page.items[i]
+        let rec = library.find { row => row.key == item.key }
+        s.cards.push(saved_card(item, rec))
+        let url = if item.poster.starts_with("https://") && item.poster.len() < 2048 { item.poster.clone() } else { "" }
+        if !url.is_empty() { any = true }
+        args.push(move url)
+    }
+    if any && (catalog(s.page.route) || is_library(s.page.route)) {
+        launch(mut rt.posters, "${rt.bin}/bloodstream-posters", args)
+    }
+}
+
+priv fn request(mut s: State, mut rt: Runtime, action: str, a: str, b: str) needs { Services } {
+    stop_child(mut rt.fetch)
+    s.loading = true
+    rt.response = ""
+    launch(mut rt.fetch, "${rt.bin}/bloodstream-addons", [rt.root.clone(), action.clone(), a.clone(), b.clone()])
+}
+
+priv fn reload(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
+    stop_child(mut rt.fetch)
+    s.loading = false
+    s.error = ""
+    s.page.items.clear()
+    let r = s.page.route.clone()
+    let query = s.page.query.clone()
+    let kind = s.page.selected.r#type.clone()
+    let id = s.page.selected.id.clone()
+    if is_library(r) {
+        for rec in library_list(rt.db, r, query) {
+            if (try std.json.decode<Item>(rec.data)) is .Ok(item) { s.page.items.push(item.clone()) }
+        }
+    } else if catalog(r) { request(mut s, mut rt, "catalog", r, query) }
+    else if r == "addons" { request(mut s, mut rt, "installed", "", "") }
+    else if r == "calendar" {
+        let shows: Vec<Item> = []
+        for rec in library_list(rt.db, "favorites", "") {
+            let show = std.json.decode<Item>(rec.data) ?? Item {}
+            if show.r#type == "series" && show.source.is_empty() && shows.len() < 16 {
+                shows.push(Item { id: show.id.clone(), r#type: "series", title: show.title.clone(), poster: show.poster.clone() })
+            }
+        }
+        if !shows.is_empty() { request(mut s, mut rt, "calendar", std.json.encode(shows), "") }
+    }
+    else if r == "episodes" { request(mut s, mut rt, "details", kind, id) }
+    else if r == "streams" { request(mut s, mut rt, "streams", kind, id) }
+    else if r == "subtitles" { request(mut s, mut rt, "subtitles", kind, id) }
+    show(mut s, mut rt, mut sh)
+}
+
+priv fn start(mut s: State, mut rt: Runtime, item: Item, move queue: Vec<Item>) needs { Services } {
+    stop_child(mut rt.player)
+    let pos: u64 = 0
+    if !s.private_session && library_get(rt.db, item.key) is .Some(rec) {
+        if !rec.finished { pos = rec.position }
+    }
+    rt.session = Session { media: item.clone(), position: pos, queue: move queue }
+    launch(mut rt.player, "${rt.bin}/bloodstream-player", player_args(item, pos, rt.cache, s.page.subtitle, rt.headless))
+    s.playing = true
+    s.status = "Opening ${item.title}…"
+    s.error = ""
+}
+
+priv fn select_item(mut s: State, mut rt: Runtime, mut sh: ui.Window, i: u64) needs { Services } {
+    if i >= s.page.items.len() || s.loading { return }
+    let item = s.page.items[i].clone()
+    if s.page.route == "subtitles" {
+        if !item.source.starts_with("https://") || !linked(item.source) { s.error = "Invalid subtitle link."; return }
+        if s.back.try_pop() is .Some(prior) {
+            s.page = prior.clone()
+            s.page.subtitle = item.source.clone()
+            s.page.subtitle_label = item.title.clone()
+            show(mut s, mut rt, mut sh)
+        }
+    } else if s.page.route == "streams" {
+        if !linked(item.source) { s.error = "This source is unsupported."; return }
+        let media = s.page.selected.clone()
+        media.source = item.source.clone()
+        media.index = item.index
+        let queue: Vec<Item> = []
+        if !s.back.is_empty() {
+            let previous = s.back[s.back.len()-1]
+            if previous.route == "episodes" {
+                for j in 0..previous.items.len() {
+                    if previous.items[j].id == media.id {
+                        queue = previous.items.slice(j+1, previous.items.len())
+                        break
+                    }
+                }
+            }
+        }
+        start(mut s, mut rt, media, move queue)
+    } else if !item.source.is_empty() && is_library(s.page.route) {
+        start(mut s, mut rt, item, [])
+    } else {
+        let series = item.r#type == "series" && s.page.route != "episodes" && s.page.route != "calendar"
+        let route = if series { "episodes" } else { "streams" }
+        let old = std.mem.replace(mut s.page, Page { route, selected: move item })
+        s.back.push(move old)
+        s.field = ""
+        reload(mut s, mut rt, mut sh)
+    }
+}
+
+priv fn navigate(mut s: State, mut rt: Runtime, mut sh: ui.Window, route: str) needs { Services } {
+    s.field = ""
+    s.back.clear()
+    s.page = Page { route: route.clone() }
+    rt.auto_next = false
+    reload(mut s, mut rt, mut sh)
+}
+
+priv fn submit(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
+    let arg = s.field.trim()
+    if s.page.route == "link" {
+        if linked(arg) { start(mut s, mut rt, direct(arg), []); s.field = "" }
+        else { s.error = "Enter a magnet link or an HTTP(S) URL." }
+    } else if s.page.route == "addons" {
+        if arg.is_empty() { s.error = "Enter a manifest URL."; return }
+        s.field = ""
+        request(mut s, mut rt, "install", arg, "")
+    } else if catalog(s.page.route) || is_library(s.page.route) {
+        s.page.query = move arg
+        s.page.offset = 0
+        reload(mut s, mut rt, mut sh)
+    }
+}
+
+pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) needs { Services } {
+    s.error = ""
+    if !(msg is .ClearCache) { s.confirm_cache = false }
+    let i = s.page.offset
+    match move msg {
+        .Edit(value) => s.field = move value
+        .Submit => submit(mut s, mut rt, mut sh)
+        .Navigate(route) => navigate(mut s, mut rt, mut sh, route)
+        .Back => {
+            rt.auto_next = false
+            if s.back.try_pop() is .Some(prior) {
+                stop_child(mut rt.fetch)
+                s.loading = false
+                s.page = prior.clone()
+                s.field = s.page.query.clone()
+                if is_library(s.page.route) { reload(mut s, mut rt, mut sh) }
+                else { show(mut s, mut rt, mut sh) }
+            } else if s.page.route == "link" { navigate(mut s, mut rt, mut sh, "movie") }
+        }
+        .SubtitleFile => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Use subtitles") }) ?? .None
+            if picked is .Some(paths) && !paths.is_empty() {
+                s.page.subtitle = paths[0].clone()
+                s.page.subtitle_label = direct(paths[0]).title
+            }
+        }
+        .ClearSubtitle => {
+            s.page.subtitle = ""
+            s.page.subtitle_label = ""
+        }
+        .Subtitles => {
+            if s.page.route != "streams" || s.loading { return }
+            let selected = s.page.selected.clone()
+            let prior = std.mem.replace(mut s.page, Page { route: "subtitles", selected })
+            s.back.push(move prior)
+            reload(mut s, mut rt, mut sh)
+        }
+        .Open => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Play") }) ?? .None
+            if picked is .Some(paths) && !paths.is_empty() { start(mut s, mut rt, direct(paths[0]), []) }
+        }
+        .Stop => {
+            stop_child(mut rt.player)
+            s.playing = false
+            s.status = ""
+            rt.auto_next = false
+            if is_library(s.page.route) { reload(mut s, mut rt, mut sh) }
+        }
+        .Clear => { s.field = ""; submit(mut s, mut rt, mut sh) }
+        .Refresh => reload(mut s, mut rt, mut sh)
+        .Select(k) => select_item(mut s, mut rt, mut sh, i+k)
+        .Save(k) => {
+            if k >= s.cards.len() { return }
+            let item = s.page.items[i+k]
+            if !library_toggle(rt.db, item.key, item.title, std.json.encode(item)) {
+                s.error = "Could not update Favorites."
+                return
+            }
+            if s.page.route == "favorites" { reload(mut s, mut rt, mut sh) }
+            else { s.cards[k].saved = !s.cards[k].saved }
+        }
+        .Remove(k) => {
+            if k >= s.cards.len() { return }
+            if s.page.route == "addons" {
+                let url = s.page.items[i+k].url.clone()
+                request(mut s, mut rt, "remove", url, "")
+            } else if is_library(s.page.route) {
+                if !library_remove(rt.db, s.page.items[i+k].key) { s.error = "Could not remove the title."; return }
+                reload(mut s, mut rt, mut sh)
+            }
+        }
+        .Previous => {
+            if i >= BATCH { s.page.offset -= BATCH; show(mut s, mut rt, mut sh) }
+        }
+        .Next => {
+            if i+BATCH < s.page.items.len() { s.page.offset += BATCH; show(mut s, mut rt, mut sh) }
+        }
+        .Theme => s.prefs.light = !s.prefs.light
+        .Autoplay => s.prefs.autoplay = !s.prefs.autoplay
+        .Quality => s.prefs.quality = (s.prefs.quality + 1) % 4
+        .Privacy => s.private_session = !s.private_session
+        .Recommend => {
+            if !catalog(s.page.route) || s.loading { return }
+            s.page.offset = 0
+            if s.page.personalized {
+                s.page.personalized = false
+                reload(mut s, mut rt, mut sh)
+            } else if personalize(mut s.page.items, library_list(rt.db, "all", "")) {
+                s.page.personalized = true
+                show(mut s, mut rt, mut sh)
+            } else { s.error = "Favorite a movie or series with genre information to get recommendations." }
+        }
+        .ClearCache => {
+            if s.playing { s.error = "Stop playback before clearing the cache."; return }
+            if !s.confirm_cache { s.confirm_cache = true; return }
+            s.confirm_cache = false
+            stop_child(mut rt.posters)
+            if clear_cache(rt.cache) { s.status = "Poster and torrent caches cleared." }
+            else { s.error = "Could not clear the cache. Check folder permissions." }
+        }
+    }
+}

@@ -1,0 +1,128 @@
+namespace app
+
+priv fn make_cache(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cache = "$root/Library/Caches/Bloodstream"
+    std.sys.Fs.make_dir_all("$cache/Posters")?
+    std.sys.Fs.make_dir_all("$cache/Torrents")?
+    return cache
+}
+
+test "clears only Posters and Torrents and recreates them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cache-normal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let cache = make_cache(root)?
+        std.sys.Fs.make_dir_all("$cache/Posters/nested")?
+        std.sys.write_text("$cache/Posters/nested/poster.rgba", "poster")?
+        std.sys.write_text("$cache/Torrents/torrent.bin", "torrent")?
+        std.sys.write_text("$cache/Keep.txt", "keep")?
+        std.sys.write_text("$root/Library/Caches/Outside.txt", "outside")?
+
+        assert clear_cache(cache)
+        assert std.sys.Fs.lstat("$cache/Posters")?.kind == .Dir
+        assert std.sys.Fs.lstat("$cache/Torrents")?.kind == .Dir
+        assert std.sys.Fs.list("$cache/Posters")?.is_empty()
+        assert std.sys.Fs.list("$cache/Torrents")?.is_empty()
+        assert std.sys.Fs.exists("$cache/Keep.txt")?
+        assert std.sys.Fs.read_text("$cache/Keep.txt")? == "keep"
+        assert std.sys.Fs.read_text("$root/Library/Caches/Outside.txt")? == "outside"
+
+        assert clear_cache(cache)
+        assert std.sys.Fs.exists("$cache/Keep.txt")?
+        assert std.sys.Fs.read_text("$cache/Keep.txt")? == "keep"
+    }
+}
+
+test "creates missing Posters and Torrents directories" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cache-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let cache = "$root/Library/Caches/Bloodstream"
+        std.sys.Fs.make_dir_all(cache)?
+        assert clear_cache(cache)
+        assert std.sys.Fs.lstat("$cache/Posters")?.kind == .Dir
+        assert std.sys.Fs.lstat("$cache/Torrents")?.kind == .Dir
+        assert std.sys.Fs.list("$cache/Posters")?.is_empty()
+        assert std.sys.Fs.list("$cache/Torrents")?.is_empty()
+    }
+}
+
+test "unlinks symlinks without touching their targets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cache-symlink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let cache = "$root/Library/Caches/Bloodstream"
+        std.sys.Fs.make_dir_all("$cache")?
+        let outside = "$root/Outside"
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/sentinel.txt", "safe")?
+        std.sys.Fs.symlink(outside, "$cache/Posters")?
+        std.sys.Fs.make_dir_all("$cache/Torrents")?
+        std.sys.write_text("$cache/Torrents/data.bin", "data")?
+        std.sys.Fs.symlink("$outside/sentinel.txt", "$cache/Torrents/sentinel-link")?
+
+        assert clear_cache(cache)
+        assert std.sys.Fs.lstat("$cache/Posters")?.kind == .Dir
+        assert std.sys.Fs.lstat("$cache/Torrents")?.kind == .Dir
+        assert std.sys.Fs.list("$cache/Posters")?.is_empty()
+        assert std.sys.Fs.list("$cache/Torrents")?.is_empty()
+        assert std.sys.Fs.exists("$outside/sentinel.txt")?
+        assert std.sys.Fs.read_text("$outside/sentinel.txt")? == "safe"
+    }
+}
+
+test "rejects cache paths whose directory chain contains a symlink" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cache-chain")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let real = make_cache("$root/real")?
+        std.sys.write_text("$real/Posters/keep.bin", "keep")?
+        std.sys.write_text("$real/Torrents/keep.bin", "keep")?
+
+        let alt_caches = "$root/alt/Library/Caches"
+        std.sys.Fs.make_dir_all(alt_caches)?
+        std.sys.Fs.symlink(real, "$alt_caches/Bloodstream")?
+        assert !clear_cache("$alt_caches/Bloodstream")
+
+        let alt_library = "$root/alt2"
+        std.sys.Fs.make_dir_all(alt_library)?
+        std.sys.Fs.symlink("$root/real/Library", "$alt_library/Library")?
+        assert !clear_cache("$alt_library/Library/Caches/Bloodstream")
+
+        assert std.sys.Fs.lstat("$real/Posters")?.kind == .Dir
+        assert std.sys.Fs.lstat("$real/Torrents")?.kind == .Dir
+        assert std.sys.Fs.read_text("$real/Posters/keep.bin")? == "keep"
+        assert std.sys.Fs.read_text("$real/Torrents/keep.bin")? == "keep"
+    }
+}
+
+test "rejects paths that are not clean app cache paths" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cache-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let cache = make_cache(root)?
+        std.sys.write_text("$cache/Posters/keep.bin", "keep")?
+        std.sys.write_text("$cache/Torrents/keep.bin", "keep")?
+
+        assert !clear_cache("$cache/")
+        assert !clear_cache("$root/Library/Caches/Other")
+        assert !clear_cache("relative/Library/Caches/Bloodstream")
+        assert !clear_cache("/Library/Caches/Bloodstream")
+        assert !clear_cache("$cache/Posters")
+        assert !clear_cache("$cache//Posters/..")
+        assert !clear_cache(cache.replace("/Library", "/./Library"))
+        assert !clear_cache(cache.replace("/Library", "/x/../Library"))
+        assert !clear_cache(cache.replace("/Library", "//Library"))
+        assert !clear_cache(cache.replace("/Caches/", "/Caches//"))
+        assert !clear_cache("$root/missing/Library/Caches/Bloodstream")
+        assert !std.sys.Fs.exists("$root/missing")?
+
+        assert std.sys.Fs.read_text("$cache/Posters/keep.bin")? == "keep"
+        assert std.sys.Fs.read_text("$cache/Torrents/keep.bin")? == "keep"
+    }
+}

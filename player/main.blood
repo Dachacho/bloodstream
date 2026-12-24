@@ -1,0 +1,220 @@
+namespace player
+
+/// Narrow native engine ABI: mpv playback plus torrent-backed sources.
+pub extern service Player {
+    fn init(headless: u32) -> i32 = "bs_init"
+    fn option(name: [u8], value: [u8]) -> i32 = "bs_option"
+    fn file_option(name: [u8], value: [u8]) -> i32 = "bs_file_option"
+    fn load(source: [u8], cache: [u8], index: i32, torrent: u32) -> i32 = "bs_load"
+    fn step() -> i32 = "bs_step"
+    fn position() -> f64 = "bs_position"
+    fn duration() -> f64 = "bs_duration"
+    fn message(mut buf: [u8]) -> u64 = "bs_message"
+    fn close() = "bs_destroy"
+}
+
+priv const MESSAGE_CAP: u64 = 4096
+priv const PROGRESS_INTERVAL_MS: u64 = 2000
+
+priv fn write_text(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn one_line(text: str) -> str {
+    text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ").trim()
+}
+
+priv fn emit_error(reason: str) needs { std.sys.Stdio } {
+    let line = one_line(reason)
+    let clean = if line.is_empty() { "playback failed" } else { line }
+    let _ = write_text("ERROR $clean\n")
+}
+
+priv fn last_message_or(fallback: str) -> str needs { Player } {
+    let raw = std.bytes.Bytes.zeroed(MESSAGE_CAP)
+    let dst: [u8] = raw.slice_mut(0, MESSAGE_CAP)
+    let got: u64 = Player.message(mut dst)
+    let count = std.num.min(got, MESSAGE_CAP)
+    if count == 0 {
+        return fallback.clone()
+    }
+    let text = try {
+        raw.to_str_range(0, count)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(raw.view_range(0, count)),
+    }
+    let clean = one_line(text)
+    if clean.is_empty() {
+        fallback.clone()
+    } else {
+        clean
+    }
+}
+
+priv fn emit_error_from_engine(fallback: str) needs { Player, std.sys.Stdio } {
+    emit_error(last_message_or(fallback))
+}
+
+priv fn emit_stats() needs { Player, std.sys.Stdio } {
+    let stats = last_message_or("")
+    if !stats.is_empty() {
+        let _ = write_text("STATS $stats\n")
+    }
+}
+
+priv fn sane_time(value: f64) -> f64 {
+    if value >= 0.0 && value < 1.0e12 {
+        value
+    } else {
+        0.0
+    }
+}
+
+priv fn emit_progress(pos: f64, dur: f64) needs { std.sys.Stdio } {
+    let p = sane_time(pos)
+    let d = sane_time(dur)
+    let _ = write_text("PROGRESS ${std.text.show(p)} ${std.text.show(d)}\n")
+}
+
+priv fn set_option(name: str, value: str) -> bool needs { Player, std.sys.Stdio } {
+    if Player.option(name, value) == 0 {
+        return true
+    }
+    emit_error_from_engine("failed to set option $name")
+    false
+}
+
+priv fn configure(opts: player.cli.Options) -> bool needs { Player, std.sys.Stdio } {
+    if !set_option("config", "no") { return false }
+    if !set_option("load-scripts", "no") { return false }
+    if !set_option("terminal", "no") { return false }
+    if !set_option("ytdl", "no") { return false }
+    let controls = if opts.headless { "no" } else { "yes" }
+    if !set_option("osc", controls) { return false }
+    if !set_option("input-default-bindings", controls) { return false }
+    if !set_option("input-vo-keyboard", controls) { return false }
+    if !set_option("keep-open", "no") { return false }
+    if !set_option("hwdec", "auto-safe") { return false }
+    if opts.source.starts_with("http://") || opts.source.starts_with("https://") {
+        // Give a linear HTTP source room for short backward demuxer seeks.
+        if !set_option("stream-buffer-size", "4194304") { return false }
+        if !set_option("network-timeout", "20") { return false }
+        if !set_option("cache-secs", "45") { return false }
+    }
+    if opts.headless {
+        if !set_option("vo", "null") { return false }
+        if !set_option("ao", "null") { return false }
+    } else {
+        if !set_option("vo", "gpu") { return false }
+        if !set_option("force-window", "yes") { return false }
+    }
+    if !opts.title.is_empty() {
+        if !set_option("force-media-title", opts.title) { return false }
+    }
+    if !opts.subtitle.is_empty() {
+        if Player.file_option("sub-files", opts.subtitle) < 0 {
+            emit_error_from_engine("could not attach subtitles")
+            return false
+        }
+    }
+    if opts.start_set {
+        if !set_option("start", std.text.show(opts.start)) { return false }
+    }
+    true
+}
+
+priv fn resolved_cache(cache: str) -> str needs { std.sys.Env } {
+    if !cache.is_empty() {
+        return cache.clone()
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        "$home/Library/Caches/Bloodstream/Torrents"
+    } else {
+        "./build/Torrents"
+    }
+}
+
+priv fn load_media(opts: player.cli.Options, cache: str) -> bool needs { std.sys.Fs, std.sys.Stdio, Player } {
+    let local = opts.source.starts_with("/") && std.text.ascii_lower_str(opts.source).ends_with(".torrent")
+    let rc = if local {
+        let bytes = try std.sys.Fs.read_regular_bounded_nofollow(opts.source, 33554432)
+        let .Ok(data) = move bytes else {
+            emit_error("Cannot read torrent. Choose a regular file up to 32 MiB.")
+            return false
+        }
+        if data.is_empty() { emit_error("Empty torrent file"); return false }
+        Player.load(data.view_of(), cache, opts.index, 1)
+    } else {
+        Player.load(opts.source, cache, opts.index, if opts.source.starts_with("magnet:?") { 1 } else { 0 })
+    }
+    if rc < 0 {
+        emit_error_from_engine("failed to load source")
+        return false
+    }
+    true
+}
+
+priv fn run(opts: player.cli.Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Player } {
+    let headless: u32 = if opts.headless { 1 } else { 0 }
+    if Player.init(headless) < 0 {
+        emit_error_from_engine("failed to initialize player")
+        return 1
+    }
+    defer Player.close()
+    if !configure(opts) {
+        return 1
+    }
+    let cache = resolved_cache(opts.cache)
+    if !load_media(opts, cache) { return 1 }
+    emit_progress(Player.position(), Player.duration())
+    emit_stats()
+    let timer = std.time.Timer.start()
+    loop {
+        let status: i32 = Player.step()
+        if status == 1 {
+            emit_progress(Player.position(), Player.duration())
+            emit_stats()
+            let _ = write_text("FINISHED\n")
+            return 0
+        }
+        if status == 2 {
+            emit_progress(Player.position(), Player.duration())
+            emit_stats()
+            return 0
+        }
+        if status < 0 {
+            emit_error_from_engine("playback failed")
+            return 1
+        }
+        if status != 0 {
+            emit_error("unexpected player status: $status")
+            return 1
+        }
+        if timer.elapsed_ms() >= PROGRESS_INTERVAL_MS {
+            emit_progress(Player.position(), Player.duration())
+            emit_stats()
+            timer = std.time.Timer.start()
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    let opts = try {
+        player.cli.parse(args.view_of())?
+    } catch {
+        player.cli.UsageError { message } => {
+            emit_error(message)
+            return 2
+        },
+    }
+    provide { Player } {
+        run(opts)
+    }
+}
