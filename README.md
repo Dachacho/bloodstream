@@ -23,11 +23,11 @@ The visual system uses warm ink and vermilion accents, a hand-drawn canvas brand
 
 The Blood add-on engine reads Cinemeta and installed manifests: string or object resources with per-resource type/ID-prefix matching, multiple catalogs per add-on, catalog names/extras/genres, search, genre and skip pagination. Catalogs are fetched through `browse`; compatibility summaries come from `diagnose`/`doctor`; Home shelves come from the `home` action.
 
-Streams support direct HTTP(S) URLs, magnet URLs, and info hashes with optional sources and file index. Raw stream hints populate seeds/peers, file size, filename and cached state. When a stream add-on provides only an info hash or trackerless magnet, Bloodstream adds four public BitTorrent trackers for peer discovery. Subtitle add-ons are queried on demand.
+Streams support direct HTTP(S) URLs, magnet URLs, and info hashes with optional sources and file index. Raw stream hints populate seeds/peers, file size, filename, cached state, `notWebReady`, and `behaviorHints.proxyHeaders.request` (object or JSON-string maps). Header names/values with CR/LF/NUL or empty names are rejected; HTTP(S) playback applies User-Agent/Referer to dedicated mpv options and remaining headers as an array option. When a stream add-on provides only an info hash or trackerless magnet, Bloodstream adds four public BitTorrent trackers for peer discovery. Subtitle add-ons are queried on demand.
 
 ## Local data, caches, and network access
 
-`~/Library/Application Support/Bloodstream/` holds the SQLite library (`library.sqlite`), installed add-on manifests and tokens (`addons.json`), and preferences (`settings.json`). These files can contain titles, source URLs and manifest tokens in plaintext. Source URLs are also passed to helpers as process arguments. **Settings → Now-playing privacy** pauses new history writes and resume lookups for the current session; it does not erase earlier activity.
+`~/Library/Application Support/Bloodstream/` holds the SQLite library (`library.sqlite`), installed add-on manifests and tokens (`addons.json`), and preferences (`settings.json`). These files can contain titles, source URLs and manifest tokens in plaintext. The app launches `bloodstream-player --stdin-config` and sends the source URL, playback position, subtitle and proxy headers as one bounded JSON object over stdin (64 KiB cap), so they do not appear in process arguments or logs. Header values are never logged, including with `BLOODSTREAM_DEBUG=1`. **Settings → Now-playing privacy** pauses new history writes and resume lookups for the current session; it does not erase earlier activity.
 
 `~/Library/Caches/Bloodstream/Posters/` holds 320×480 poster textures, `Backdrops/` holds 1344×480 spotlight stills, and `Torrents/` holds libtorrent piece data. Torrent files persist per info hash. The default **Cache limit** is 2 GB, configurable to Unlimited, 512 MB, 1 GB, 2 GB, 5 GB or 10 GB. When over budget, Bloodstream removes the least-recently-modified torrent info-hash folders (never active playback) and oldest artwork files; LRU order uses filesystem modification time because Blood's std filesystem layer does not expose atime. Budget enforcement runs at startup, when opening Settings, after catalog loads and after playback stops. **Clear cache** requires a second confirmation while playback is stopped and deletes only these three cache folders; library and settings remain.
 
@@ -70,6 +70,9 @@ HOME="$PWD/build/demo" Bloodstream.app/Contents/MacOS/Bloodstream --capture "$PW
 
 # Read libmpv diagnostics on stderr while debugging playback.
 BLOODSTREAM_DEBUG=1 Bloodstream.app/Contents/MacOS/bloodstream-player -- /absolute/path/video.mp4
+
+# Launch the player from a stdin JSON config instead of argv.
+printf '%s' '{"source":"/absolute/path/video.mp4","start":0,"start_set":false}' | Bloodstream.app/Contents/MacOS/bloodstream-player --stdin-config
 ```
 
 `--capture` uses the HOME directory you provide. Captures and debug logs can contain private URLs.
@@ -79,9 +82,9 @@ BLOODSTREAM_DEBUG=1 Bloodstream.app/Contents/MacOS/bloodstream-player -- /absolu
 - `app/` — Blood UI shell (`view.blood`, `home.blood`, `spotlight.blood`, `panels.blood`, `gallery.blood`, `signal.blood`), state/event loop (`main.blood`, `controller.blood`, `model.blood`), stream intelligence (`ranking.blood`), cache budgeting (`cache_budget.blood`), playback progress (`play.blood`), image staging (`stage.blood`), SQLite library, cache cleanup, process supervision, preview/smoke harnesses and the `sql.sqlite` library.
 - `addons/` — Blood Stremio-compatible engine: manifest/resource parsing, catalog extras and pagination, Home shelves, stream/subtitle normalization, compatibility diagnostics and fallback trackers. Network requests use `/usr/bin/curl` with fixed argv and no shell.
 - `posters/` — Blood poster/backdrop downloader, BLAKE3-keyed cache, image decoding via `pkg/image`, resizing, scrim and cache pruning.
-- `player/` — Blood player CLI, argument validation, mpv options and progress/status reporting. `scheduler/` — Blood piece-window/deadline policy shared with libtorrent.
+- `player/` — Blood player CLI, `--stdin-config` JSON validation, argument validation, mpv options (including proxy headers) and progress/status reporting. `scheduler/` — Blood piece-window/deadline policy shared with libtorrent.
 - `icon/` — native icon art, tests and `.icns` assembly in Blood.
 - `native/torrent.cpp` — libtorrent C++ API adapter: validated seekable piece reader that calls the Blood scheduler exports.
 - `native/engine.mm` — narrow Objective-C++/AppKit bridge for libmpv stream callbacks and the macOS video-output run loop. UI, ranking, buffering policy and add-on logic stay in Blood.
 
-Current streaming-client boundaries: no Stremio account sync yet, no native Debrid account integrations, no custom provider-auth headers, casting, Live TV, watch parties or full player HUD yet. Add-on manifests and metadata are untrusted network input handled best-effort; this is a local-first app, not a sandboxed security boundary. The player has not been benchmarked for 4K/HDR/high-refresh performance, and HTTP seeking depends on server range support.
+Current streaming-client boundaries: no Stremio account sync yet, no native Debrid account integrations, casting, Live TV, watch parties or full player HUD yet. Add-on `proxyHeaders` are supported for HTTP(S) streams; custom user-entered provider-auth headers are not yet exposed in Settings. Add-on manifests and metadata are untrusted network input handled best-effort; this is a local-first app, not a sandboxed security boundary. The player has not been benchmarked for 4K/HDR/high-refresh performance, and HTTP seeking depends on server range support.

@@ -156,3 +156,67 @@ test "8 MiB no-newline payload is accepted and overflow fails" {
         close_child(move over)
     }
 }
+
+priv fn repeat_text(chunk: str, times: u64) -> str {
+    let parts = Vec.new<str>()
+    for i in 0..times { parts.push(chunk.clone()) }
+    std.text.join(parts, "")
+}
+
+test "start_child_with_stdin delivers payload and closes stdin" {
+    provide { std.sys.SystemProcess } {
+        let payload = "{\"source\":\"https://example.com/private\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer token\"}]}"
+        let c = start_child_with_stdin("/bin/cat", [], payload)
+        assert child_running(c)
+        let out = pump(mut c)
+        assert !child_failed(c)
+        assert out == payload
+        close_child(move c)
+
+        let eof_child = start_child_with_stdin("/bin/sh", ["-c", "cat; printf ':eof'"], "abc")
+        let eof_out = pump(mut eof_child)
+        assert !child_failed(eof_child)
+        assert eof_out == "abc:eof"
+        close_child(move eof_child)
+    }
+}
+
+test "start_child_with_stdin handles empty and 64 KiB payloads" {
+    provide { std.sys.SystemProcess } {
+        let empty = start_child_with_stdin("/bin/cat", [], "")
+        assert pump(mut empty) == ""
+        assert !child_failed(empty)
+        close_child(move empty)
+
+        let big = repeat_text("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1024)
+        assert big.len() == 65536u64
+        let c = start_child_with_stdin("/bin/cat", [], big)
+        let out = pump(mut c)
+        assert out.len() == 65536u64
+        assert out == big
+        assert !child_failed(c)
+        close_child(move c)
+    }
+}
+
+test "start_child_with_stdin rejects oversize payloads and NUL args" {
+    provide { std.sys.SystemProcess } {
+        let over = repeat_text("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1025)
+        assert over.len() == 65600u64
+        let c = start_child_with_stdin("/bin/cat", [], over)
+        assert child_failed(c)
+        assert !child_running(c)
+        assert read_child(mut c) == ""
+        close_child(move c)
+
+        let bad_arg = start_child_with_stdin("/bin/cat", ["bad\0arg"], "x")
+        assert child_failed(bad_arg)
+        assert !child_running(bad_arg)
+        close_child(move bad_arg)
+
+        let missing = start_child_with_stdin("/definitely/not/a/real/binary-xyz", [], "x")
+        assert child_failed(missing)
+        assert !child_running(missing)
+        close_child(move missing)
+    }
+}

@@ -136,3 +136,98 @@ test "rejects unsupported or malformed sources" {
     assert error_of(["--subtitle", "ftp://example.com/a.srt", "--", "/a.mkv"]).contains("unsupported")
     assert error_of(["--subtitle", "http://", "--", "/a.mkv"]).contains("invalid URL")
 }
+
+priv fn stdin_error(text: str) -> str {
+    try {
+        let _ = parse_stdin_config(text)?
+        ""
+    } catch {
+        UsageError { message } => message,
+    }
+}
+
+test "stdin-config flag is standalone and preserves CLI mode" {
+    let only = try { parse(["--stdin-config"])? } catch { UsageError { message } => fail UsageError { message } }
+    assert only.stdin_config
+    assert only.source == "" && only.headers.is_empty() && only.index == -1
+
+    assert error_of(["--stdin-config", "--", "/a.mkv"]).contains("stdin-config")
+    assert error_of(["--", "/a.mkv", "--stdin-config"]).contains("stdin-config")
+    let cli = try { parse(["--", "/a.mkv"])? } catch { UsageError { message } => fail UsageError { message } }
+    assert !cli.stdin_config && cli.source == "/a.mkv" && cli.headers.is_empty()
+    let dashed = try { parse(["--", "--stdin-config"])? } catch { UsageError { message } => fail UsageError { message } }
+    assert !dashed.stdin_config && dashed.source == "--stdin-config"
+}
+
+test "stdin config parses valid JSON object with headers" {
+    let text = "{\"source\":\"https://cdn.example/movie.mkv\",\"cache\":\"/tmp/bs-cache\",\"index\":2,\"start\":42.25,\"start_set\":true,\"title\":\"My Movie\",\"subtitle\":\"https://subs.example/en.vtt\",\"headless\":true,\"headers\":[{\"name\":\"Referer\",\"value\":\"https://example.com\"},{\"name\":\" User-Agent \",\"value\":\"Bloodstream/1\"},{\"name\":\"X-Empty\",\"value\":\"\"}],\"not_web_ready\":true,\"future_field\":123}"
+    let opts = try { parse_stdin_config(text)? } catch { UsageError { message } => fail UsageError { message } }
+    assert opts.source == "https://cdn.example/movie.mkv"
+    assert opts.cache == "/tmp/bs-cache"
+    assert opts.index == 2
+    assert opts.start == 42.25 && opts.start_set
+    assert opts.title == "My Movie"
+    assert opts.subtitle == "https://subs.example/en.vtt"
+    assert opts.headless && opts.not_web_ready && !opts.stdin_config
+    assert opts.headers.len() == 3
+    assert opts.headers[0].name == "Referer" && opts.headers[0].value == "https://example.com"
+    assert opts.headers[1].name == "User-Agent" && opts.headers[1].value == "Bloodstream/1"
+    assert opts.headers[2].name == "X-Empty" && opts.headers[2].value == ""
+
+    let defaults = try { parse_stdin_config("{\"source\":\"magnet:?xt=urn:btih:abc\"}")? } catch { UsageError { message } => fail UsageError { message } }
+    assert defaults.cache == "" && defaults.index == -1
+    assert defaults.start == 0.0 && !defaults.start_set && !defaults.headless
+    assert defaults.headers.is_empty()
+    let positive = try { parse_stdin_config("{\"source\":\"/tmp/movie.torrent\",\"start\":5.5,\"start_set\":true}")? } catch { UsageError { message } => fail UsageError { message } }
+    assert positive.start == 5.5 && positive.start_set
+    let unset = try { parse_stdin_config("{\"source\":\"/tmp/movie.torrent\",\"start\":5.5}")? } catch { UsageError { message } => fail UsageError { message } }
+    assert unset.start == 5.5 && !unset.start_set
+    let explicit_zero = try { parse_stdin_config("{\"source\":\"/a.mkv\",\"start\":0,\"start_set\":true}")? } catch { UsageError { message } => fail UsageError { message } }
+    assert explicit_zero.start == 0.0 && explicit_zero.start_set
+}
+
+test "stdin config rejects malformed JSON trailing garbage and oversized limits" {
+    assert stdin_error("").contains("invalid stdin config JSON")
+    assert stdin_error("{broken").contains("invalid stdin config JSON")
+    assert stdin_error("{\"source\":\"https://a.example/x\"} trailing").contains("invalid stdin config JSON")
+    assert stdin_error("[]").contains("invalid stdin config JSON")
+    assert stdin_error("\"https://a.example/x\"").contains("invalid stdin config JSON")
+    assert MAX_STDIN_CONFIG == 65536u64
+}
+
+test "stdin config validates source index start subtitle cache like CLI" {
+    assert stdin_error("{}").contains("SOURCE")
+    assert stdin_error("{\"source\":\"   \"}").contains("empty")
+    assert stdin_error("{\"source\":\"ftp://example.com/a.mp4\"}").contains("unsupported")
+    assert stdin_error("{\"source\":\"https://\"}").contains("invalid URL")
+    assert stdin_error("{\"source\":\"movie.torrent\"}").contains("absolute")
+    assert stdin_error("{\"source\":\"magnet:?dn=x\"}").contains("magnet")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"index\":-2}").contains("negative")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"start\":-0.5}").contains("non-negative")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"subtitle\":\"ftp://subs.example/a.srt\"}").contains("unsupported")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"subtitle\":\"http://\"}").contains("invalid URL")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"cache\":\"/\"}").contains("root")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"cache\":\"   \"}").contains("non-empty")
+    assert stdin_error("{\"source\":\"https://a.example/x\",\"index\":\"bad\"}").contains("invalid stdin config JSON")
+}
+
+test "stdin config headers reject CRLF NUL empty names and never leak values" {
+    assert sanitize_header("Referer", "https://example.com") is .Some(_)
+    assert sanitize_header("", "x") is .None
+    assert sanitize_header("  ", "x") is .None
+    assert sanitize_header("X-Bad\r\nInjected", "x") is .None
+    assert sanitize_header("X-Bad:Name", "x") is .None
+    assert sanitize_header("X-Test", "ok\r\nInjected: 1") is .None
+    assert sanitize_header("X-Test", "ok\nextra") is .None
+    assert sanitize_header("X-Test", "ok\0nul") is .None
+    assert sanitize_header("X-Test", "tab\tvalue") is .None
+
+    let empty_name = stdin_error("{\"source\":\"https://a.example/x\",\"headers\":[{\"name\":\"\",\"value\":\"secret-value\"}]}")
+    assert empty_name.contains("header") && !empty_name.contains("secret-value")
+    let crlf_name = stdin_error("{\"source\":\"https://a.example/x\",\"headers\":[{\"name\":\"X-Bad\\r\\nInjected\",\"value\":\"secret-value\"}]}")
+    assert crlf_name.contains("header") && !crlf_name.contains("secret-value")
+    let crlf_value = stdin_error("{\"source\":\"https://a.example/x\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer secret\\r\\nX-Evil: 1\"}]}")
+    assert crlf_value.contains("header") && !crlf_value.contains("secret") && !crlf_value.contains("Bearer")
+    let nul_value = stdin_error("{\"source\":\"https://a.example/x\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer secret\\u0000tail\"}]}")
+    assert nul_value.contains("header") && !nul_value.contains("secret")
+}

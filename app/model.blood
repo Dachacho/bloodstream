@@ -1,5 +1,11 @@
 namespace app
 
+@derive(std.Json, std.Eq)
+pub struct Header {
+    pub name: str = ""
+    pub value: str = ""
+}
+
 @derive(std.Json)
 pub struct Item {
     pub key: str = ""
@@ -30,6 +36,8 @@ pub struct Item {
     pub catalog_count: u64 = 0
     pub health: str = ""
     pub health_detail: str = ""
+    pub headers: Vec<Header> = []
+    pub not_web_ready: bool = false
 }
 
 // A Home shelf is served by the add-on engine's `home` action (or by the
@@ -261,6 +269,18 @@ test "settings and titles saved before the artwork update still open" {
     assert rank_prefs(Preferences { safety: 2 }).safety == Safety.Off
     let item = std.json.decode<Item>("{\"key\":\"one\",\"title\":\"Old\",\"type\":\"movie\",\"id\":\"\",\"poster\":\"\",\"description\":\"\",\"year\":\"\",\"source\":\"\",\"index\":-1,\"url\":\"\",\"genres\":[]}")?
     assert item.title == "Old" && item.backdrop.is_empty()
+    assert item.headers.is_empty() && !item.not_web_ready
+    let with_headers = Item {
+        key: "two",
+        headers: [Header { name: "Referer", value: "https://example.com" }],
+        not_web_ready: true,
+    }
+    let encoded = std.json.encode(with_headers)
+    assert encoded.contains("\"headers\":[{\"name\":\"Referer\",\"value\":\"https://example.com\"}]")
+    assert encoded.contains("\"not_web_ready\":true")
+    let decoded = std.json.decode<Item>(encoded)?
+    assert decoded.headers.len() == 1 && decoded.headers[0].name == "Referer"
+    assert decoded.not_web_ready
 }
 
 // Use only local genre matches. Keep the provider order for ties and put

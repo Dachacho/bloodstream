@@ -1,6 +1,12 @@
 namespace addons
 
 @derive(std.Json, std.Eq)
+pub struct Header {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, std.Eq)
 pub struct Item {
     key: str = ""
     title: str = ""
@@ -27,6 +33,8 @@ pub struct Item {
     catalog_count: u64 = 0
     health: str = ""
     health_detail: str = ""
+    pub headers: Vec<Header> = []
+    pub not_web_ready: bool = false
 }
 
 @derive(std.Json)
@@ -2299,6 +2307,65 @@ priv fn hints_of(raw: std.json.Value) -> Option<std.json.Value> {
     }
 }
 
+/// Rejects header names/values that could inject a second HTTP header or
+/// terminate a C string. Names must be non-empty HTTP-style tokens.
+pub fn sanitize_header(name: str, value: str) -> Option<Header> {
+    let clean_name = name.trim()
+    if clean_name.len() == 0 { return .None }
+    for i in 0..clean_name.len() {
+        let b = std.text.byte(clean_name, i)
+        if b <= 32u8 || b == 127u8 || b == 58u8 { return .None }
+    }
+    for i in 0..value.len() {
+        let b = std.text.byte(value, i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    .Some(Header { name: clean_name.clone(), value: value.clone() })
+}
+
+priv fn append_header_entries(v: std.json.Value, mut out: Vec<Header>) {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let item_value = values[i].clone()
+                match item_value {
+                    .Str { value } => match sanitize_header(keys[i].clone(), value) {
+                        .Some(h) => out.push(h),
+                        .None => {}
+                    },
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+// Stremio add-ons publish authenticated request headers either directly under
+// behaviorHints.proxyHeaders.request or as a JSON-encoded string map there.
+priv fn stream_headers(raw: std.json.Value) -> Vec<Header> {
+    let out = Vec.new<Header>()
+    match hints_of(raw) {
+        .Some(bh) => match v_get(bh, "proxyHeaders") {
+            .Some(ph) => if v_is_object(ph) {
+                match v_get(ph, "request") {
+                    .Some(req) => match req {
+                        .Str { value } => match decode_json(value) {
+                            .Some(obj) => append_header_entries(obj, mut out),
+                            .None => {}
+                        },
+                        _ => append_header_entries(req, mut out),
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    out
+}
+
 priv fn find_i64_field(obj: std.json.Value, keys: Vec<str>) -> Option<i64> {
     for key in keys {
         match v_get(obj, key) {
@@ -2674,6 +2741,14 @@ priv fn normalize_stream(raw: std.json.Value, tag: str) -> Option<StreamRow> {
         },
     }
 
+    let headers = stream_headers(raw)
+    let not_web_ready = match hints_of(raw) {
+        .Some(bh) => match find_bool_field(bh, ["notWebReady"]) {
+            .Some(flag) => flag,
+            .None => false,
+        },
+        .None => false,
+    }
     let identity = if torrent {
         "torrent\n${info_hash}\n${index}"
     } else {
@@ -2691,6 +2766,8 @@ priv fn normalize_stream(raw: std.json.Value, tag: str) -> Option<StreamRow> {
         size_bytes: size_bytes,
         filename: filename,
         cached: cached,
+        headers: headers,
+        not_web_ready: not_web_ready,
     }
     .Some(StreamRow { item: item, score: quality_score(raw), identity: identity, seq: 0u64 })
 }

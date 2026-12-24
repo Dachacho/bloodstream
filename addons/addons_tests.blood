@@ -551,3 +551,62 @@ test "custom camelCase extras preserve manifest key names and match case-insensi
     let lower_extra = build_catalog_extra(c, lower_spec)?
     assert lower_extra == "lastVideosIds=tt1"
 }
+
+test "proxyHeaders request object and string maps populate sanitized headers" {
+    let object_v = test_json("{\"name\":\"Auth 1080p\",\"url\":\"https://cdn.example/v.mp4\",\"behaviorHints\":{\"proxyHeaders\":{\"request\":{\"Referer\":\"https://example.com/watch\",\"User-Agent\":\"Bloodstream/1\",\"Authorization\":\"Bearer secret-token\"}},\"notWebReady\":true}}")
+    let object_row = normalize_stream(object_v, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert object_row.item.headers.len() == 3
+    assert object_row.item.headers[0].name == "Referer" && object_row.item.headers[0].value == "https://example.com/watch"
+    assert object_row.item.headers[1].name == "User-Agent" && object_row.item.headers[1].value == "Bloodstream/1"
+    assert object_row.item.headers[2].name == "Authorization" && object_row.item.headers[2].value == "Bearer secret-token"
+    assert object_row.item.not_web_ready
+
+    let string_v = test_json("{\"name\":\"Encoded\",\"url\":\"https://cdn.example/s.mkv\",\"behaviorHints\":{\"proxyHeaders\":{\"request\":\"{\\\"Referer\\\":\\\"https://ref.example/\\\",\\\"X-Api-Key\\\":\\\"abc123\\\"}\"}}}")
+    let string_row = normalize_stream(string_v, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert string_row.item.headers.len() == 2
+    assert string_row.item.headers[0].name == "Referer" && string_row.item.headers[0].value == "https://ref.example/"
+    assert string_row.item.headers[1].name == "X-Api-Key" && string_row.item.headers[1].value == "abc123"
+    assert !string_row.item.not_web_ready
+    let encoded = std.json.encode(string_row.item)
+    assert encoded.contains("\"headers\":[{\"name\":\"Referer\"")
+    assert encoded.contains("\"not_web_ready\":false")
+}
+
+test "proxyHeaders rejects CRLF NUL empty names and malformed maps" {
+    assert sanitize_header("", "value") is .None
+    assert sanitize_header("   ", "value") is .None
+    assert sanitize_header("X\r\nInjected", "value") is .None
+    assert sanitize_header("X-Bad:Name", "value") is .None
+    assert sanitize_header("X-Test", "ok\r\nX-Evil: 1") is .None
+    assert sanitize_header("X-Test", "ok\nextra") is .None
+    assert sanitize_header("X-Test", "ok\0nul") is .None
+    assert sanitize_header("X-Test", "safe value") is .Some(h) && h.name == "X-Test" && h.value == "safe value"
+
+    let mixed = test_json("{\"name\":\"Mixed\",\"url\":\"https://cdn.example/m.mp4\",\"behaviorHints\":{\"proxyHeaders\":{\"request\":{\"Referer\":\"https://good.example\",\"\":\"empty-name\",\"X-Bad\\r\\nInjected\":\"bad\",\"X-Value\":\"bad\\r\\nInjected\",\"X-Nul\":\"bad\\u0000value\",\"X-Number\":7}}}}")
+    let row = normalize_stream(mixed, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert row.item.headers.len() == 1
+    assert row.item.headers[0].name == "Referer" && row.item.headers[0].value == "https://good.example"
+
+    let malformed = test_json("{\"name\":\"Malformed\",\"url\":\"https://cdn.example/bad.mp4\",\"behaviorHints\":{\"proxyHeaders\":{\"request\":\"{broken\"}}}")
+    let malformed_row = normalize_stream(malformed, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert malformed_row.item.headers.is_empty()
+    let wrong_shape = test_json("{\"name\":\"Wrong\",\"url\":\"https://cdn.example/w.mp4\",\"behaviorHints\":{\"proxyHeaders\":{\"request\":[\"Referer\",\"x\"]}}}")
+    let wrong_row = normalize_stream(wrong_shape, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert wrong_row.item.headers.is_empty()
+}
+
+test "missing behaviorHints and legacy items default headers empty" {
+    let legacy = test_json("{\"name\":\"Plain\",\"url\":\"https://cdn.example/plain.mp4\"}")
+    let row = normalize_stream(legacy, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert row.item.headers.is_empty() && !row.item.not_web_ready
+
+    let other_hints = test_json("{\"name\":\"Hints\",\"url\":\"https://cdn.example/h.mp4\",\"behaviorHints\":{\"filename\":\"h.mp4\"}}")
+    let hint_row = normalize_stream(other_hints, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert hint_row.item.headers.is_empty() && !hint_row.item.not_web_ready
+
+    let decoded = std.json.decode<Item>("{\"key\":\"legacy\",\"title\":\"Old\"}")?
+    assert decoded.headers.is_empty() && !decoded.not_web_ready
+    let defaults = std.json.encode(Item { key: "k" })
+    assert defaults.contains("\"headers\":[]")
+    assert defaults.contains("\"not_web_ready\":false")
+}

@@ -37,7 +37,46 @@ pub fn progress(mut session: Session, line: str) -> bool {
     false
 }
 
-pub fn player_args(media: Item, start: u64, path: str, subtitle: str, headless: bool) -> Vec<str> {
+@derive(std.Json)
+pub struct PlayerConfig {
+    pub source: str = ""
+    pub cache: str = ""
+    pub index: i32 = -1
+    pub start: f64 = 0.0
+    pub start_set: bool = false
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub headless: bool = false
+    pub headers: Vec<Header> = []
+}
+
+/// The player now receives its source, start position, subtitle and proxy
+/// headers over stdin so secrets never appear in the process argv.
+pub fn player_config(media: Item, start: u64, path: str, subtitle: str, headless: bool) -> PlayerConfig {
+    let index: i32 = if media.index >= 0 && media.index <= 2147483647 { media.index.to_i32() } else { -1 }
+    let title = if media.title.trim().is_empty() { "" } else { media.title.clone() }
+    PlayerConfig {
+        source: media.source.clone(),
+        cache: "${path}/Torrents",
+        index: index,
+        start: start.to_f64(),
+        start_set: start > 0,
+        title: title,
+        subtitle: subtitle.clone(),
+        headless: headless,
+        headers: media.headers.clone(),
+    }
+}
+
+pub fn player_stdin_config(media: Item, start: u64, path: str, subtitle: str, headless: bool) -> str {
+    std.json.encode(player_config(media, start, path, subtitle, headless))
+}
+
+pub fn player_launch_args() -> Vec<str> {
+    ["--stdin-config"]
+}
+
+priv fn player_args(media: Item, start: u64, path: str, subtitle: str, headless: bool) -> Vec<str> {
     let args: Vec<str> = ["--cache", "$path/Torrents"]
     if headless { args.push("--headless") }
     if !media.title.trim().is_empty() && !media.title.starts_with("--") {
@@ -90,4 +129,38 @@ test "network inputs cannot open arbitrary local files" {
     let args = player_args(direct("/Movies/one film.mp4"), 14, "cache", "/a.srt", false)
     assert args[4] == "--subtitle" && args[5] == "/a.srt"
     assert args[args.len()-1] == "/Movies/one film.mp4"
+}
+
+test "player stdin config carries source headers and playback state" {
+    let item = Item {
+        key: "movie:1",
+        title: "Film",
+        source: "https://cdn.example/secret-token/video.mkv",
+        index: 3,
+        headers: [
+            Header { name: "Referer", value: "https://watch.example" },
+            Header { name: "Authorization", value: "Bearer top-secret" },
+        ],
+    }
+    let encoded = player_stdin_config(item, 42, "/tmp/cache", "/subs/en.srt", true)
+    let cfg = std.json.decode<PlayerConfig>(encoded)?
+    assert cfg.source == "https://cdn.example/secret-token/video.mkv"
+    assert cfg.cache == "/tmp/cache/Torrents"
+    assert cfg.index == 3
+    assert cfg.start == 42.0 && cfg.start_set
+    assert cfg.title == "Film"
+    assert cfg.subtitle == "/subs/en.srt"
+    assert cfg.headless
+    assert cfg.headers.len() == 2 && cfg.headers[1].value == "Bearer top-secret"
+    let launch = player_launch_args()
+    assert launch.len() == 1 && launch[0] == "--stdin-config"
+    assert !launch.contains("https://cdn.example/secret-token/video.mkv")
+    assert !launch.contains("Bearer top-secret")
+
+    let local = Item { source: "/Movies/one.torrent", index: -1 }
+    let local_cfg = std.json.decode<PlayerConfig>(player_stdin_config(local, 0, "cache", "", false))?
+    assert local_cfg.source == "/Movies/one.torrent"
+    assert local_cfg.cache == "cache/Torrents"
+    assert local_cfg.index == -1 && local_cfg.start == 0.0 && !local_cfg.start_set
+    assert !local_cfg.headless && local_cfg.headers.is_empty()
 }

@@ -5,6 +5,7 @@ pub extern service Player {
     fn init(headless: u32) -> i32 = "bs_init"
     fn option(name: [u8], value: [u8]) -> i32 = "bs_option"
     fn file_option(name: [u8], value: [u8]) -> i32 = "bs_file_option"
+    fn list_option(name: [u8], values: [u8]) -> i32 = "bs_list_option"
     fn load(source: [u8], cache: [u8], index: i32, torrent: u32) -> i32 = "bs_load"
     fn step() -> i32 = "bs_step"
     fn position() -> f64 = "bs_position"
@@ -113,6 +114,7 @@ priv fn configure(opts: player.cli.Options) -> bool needs { Player, std.sys.Stdi
         if !set_option("vo", "gpu") { return false }
         if !set_option("force-window", "yes") { return false }
     }
+    if !configure_http_headers(opts) { return false }
     if !opts.title.is_empty() {
         if !set_option("force-media-title", opts.title) { return false }
     }
@@ -124,6 +126,33 @@ priv fn configure(opts: player.cli.Options) -> bool needs { Player, std.sys.Stdi
     }
     if opts.start_set {
         if !set_option("start", std.text.show(opts.start)) { return false }
+    }
+    true
+}
+
+// Only HTTP(S) sources can use proxyHeaders. Keep User-Agent/Referer on their
+// dedicated mpv options and pass everything else as a string array so values
+// with commas/colons survive intact. Never include header values in errors.
+priv fn configure_http_headers(opts: player.cli.Options) -> bool needs { Player, std.sys.Stdio } {
+    let is_http = opts.source.starts_with("http://") || opts.source.starts_with("https://")
+    if !is_http || opts.headers.is_empty() { return true }
+    let extra = Vec.new<str>()
+    for header in opts.headers {
+        let lower = std.text.ascii_lower_str(header.name)
+        if lower == "user-agent" {
+            if !set_option("user-agent", header.value) { return false }
+        } else if lower == "referer" {
+            if !set_option("referrer", header.value) { return false }
+        } else {
+            extra.push("${header.name}: ${header.value}")
+        }
+    }
+    if !extra.is_empty() {
+        let packed = std.text.join(extra, "\0")
+        if Player.list_option("http-header-fields", packed) < 0 {
+            emit_error_from_engine("failed to set HTTP headers")
+            return false
+        }
     }
     true
 }
@@ -204,10 +233,28 @@ priv fn run(opts: player.cli.Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     }
 }
 
+priv fn stdin_options() -> player.cli.Options needs { std.sys.Stdio } fails { player.cli.UsageError } {
+    let bytes = try {
+        std.sys.Stdio.read_all_bytes(player.cli.MAX_STDIN_CONFIG)?
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Invalid => fail player.cli.UsageError { message: "stdin config exceeds ${player.cli.MAX_STDIN_CONFIG} bytes" },
+            _ => fail player.cli.UsageError { message: "could not read stdin config" },
+        },
+    }
+    let text = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => fail player.cli.UsageError { message: "stdin config is not valid UTF-8" },
+    }
+    player.cli.parse_stdin_config(text)?
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let args = std.os.args()
     let opts = try {
-        player.cli.parse(args.view_of())?
+        let parsed = player.cli.parse(args.view_of())?
+        if parsed.stdin_config { stdin_options()? } else { parsed }
     } catch {
         player.cli.UsageError { message } => {
             emit_error(message)
