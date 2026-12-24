@@ -27,6 +27,8 @@ pub struct Item {
     pub peers: i64 = -1
     pub size_bytes: u64 = 0
     pub filename: str = ""
+    // Optional ISO language tag supplied by subtitle/add-on metadata.
+    pub lang: str = ""
     pub cached: bool = false
     // Optional add-on diagnostics. Missing fields keep older add-on helpers
     // working and simply hide the corresponding badges/status in the UI.
@@ -128,6 +130,11 @@ pub enum Msg {
     DownloadLimit
     UploadLimit
     NetInterface(str)
+    AudioLang
+    SubLang
+    SubDelay
+    PlayBest
+    PlayEpisode(u64)
 }
 
 @derive(std.Json)
@@ -146,6 +153,12 @@ pub struct Preferences {
     pub max_ul_kbps: u64 = 0
     // Empty = automatic/default interface; otherwise e.g. "en0" or "utun4".
     pub net_interface: str = ""
+    // Preferred track languages. Empty means the player default; subtitle
+    // language "off" also disables automatic subtitle selection.
+    pub audio_lang: str = "eng"
+    pub sub_lang: str = "eng"
+    // Default subtitle cue offset in milliseconds (negative = earlier).
+    pub sub_delay_ms: i64 = 0
 }
 
 pub struct HomeState {
@@ -180,6 +193,9 @@ pub struct State {
     pub stage: Stage = Stage {}
     pub display_face: u8 = ui.FACE_BOLD
     pub cache_bytes: u64 = 0
+    // Best-effort background subtitle lookup for the current stream list.
+    pub auto_sub_fetch: bool = false
+    pub auto_sub_key: str = ""
 }
 
 pub const BATCH: u64 = 36
@@ -290,6 +306,73 @@ pub fn quality_label(q: u64) -> str {
     match q { 1 => "4K", 2 => "1080p", 3 => "720p", _ => "Any quality" }
 }
 
+/// Supported ISO 639-2/B track language codes. Empty means automatic.
+pub fn valid_audio_lang(code: str) -> bool {
+    match code {
+        "" | "eng" | "jpn" | "spa" | "fra" | "deu" | "kor" | "por" | "ita" | "rus" | "ara" | "zho" => true,
+        _ => false,
+    }
+}
+
+/// Subtitle language accepts the audio list plus "off" to disable auto-subs.
+pub fn valid_sub_lang(code: str) -> bool {
+    code == "off" || valid_audio_lang(code)
+}
+
+pub fn lang_label(code: str) -> str {
+    match code {
+        "eng" => "English",
+        "jpn" => "Japanese",
+        "spa" => "Spanish",
+        "fra" => "French",
+        "deu" => "German",
+        "kor" => "Korean",
+        "por" => "Portuguese",
+        "ita" => "Italian",
+        "rus" => "Russian",
+        "ara" => "Arabic",
+        "zho" => "Chinese",
+        "off" => "Off",
+        _ => "Default",
+    }
+}
+
+pub fn next_audio_lang(code: str) -> str {
+    let choices: Vec<str> = ["eng", "jpn", "spa", "fra", "deu", "kor", "por", "ita", "rus", "ara", "zho", ""]
+    for i in 0..choices.len() {
+        if choices[i] == code { return choices[(i + 1) % choices.len()].clone() }
+    }
+    "eng"
+}
+
+pub fn next_sub_lang(code: str) -> str {
+    let choices: Vec<str> = ["eng", "jpn", "spa", "fra", "deu", "kor", "por", "ita", "rus", "ara", "zho", "off", ""]
+    for i in 0..choices.len() {
+        if choices[i] == code { return choices[(i + 1) % choices.len()].clone() }
+    }
+    "eng"
+}
+
+pub const MAX_SUB_DELAY_MS: i64 = 60000
+
+pub fn valid_sub_delay_ms(ms: i64) -> bool {
+    ms >= -MAX_SUB_DELAY_MS && ms <= MAX_SUB_DELAY_MS
+}
+
+pub fn sub_delay_label(ms: i64) -> str {
+    if ms == 0 { return "0 ms" }
+    if ms > 0 { return "+${ms} ms" }
+    "${ms} ms"
+}
+
+pub fn next_sub_delay(ms: i64) -> i64 {
+    let choices: Vec<i64> = [-2000, -1000, -500, 0, 500, 1000, 2000]
+    for i in 0..choices.len() {
+        if choices[i] == ms { return choices[(i + 1) % choices.len()] }
+    }
+    0
+}
+
 pub fn safety_label(v: u64) -> str {
     match v { 1 => "Strict", 2 => "Off", _ => "Balanced" }
 }
@@ -379,6 +462,7 @@ test "settings and titles saved before the artwork update still open" {
     assert rank_prefs(Preferences { safety: 1 }).safety == Safety.Strict
     assert rank_prefs(Preferences { safety: 2 }).safety == Safety.Off
     assert prefs.max_dl_kbps == 0 && prefs.max_ul_kbps == 0 && prefs.net_interface == ""
+    assert prefs.audio_lang == "eng" && prefs.sub_lang == "eng" && prefs.sub_delay_ms == 0
     assert rate_label(0) == "Unlimited" && rate_label(5120) == "5 MB/s" && rate_label(250) == "250 KB/s"
     assert next_dl_limit(0) == 5120 && next_dl_limit(5120) == 10240 && next_dl_limit(25600) == 0
     assert next_ul_limit(0) == 250 && next_ul_limit(250) == 1024 && next_ul_limit(5120) == 0
@@ -402,6 +486,38 @@ test "settings and titles saved before the artwork update still open" {
     assert decoded.headers.len() == 1 && decoded.headers[0].name == "Referer"
     assert decoded.not_web_ready
     assert item.enabled && item.configure_url.is_empty()
+}
+
+test "language preferences validate, label and cycle" {
+    let legacy = std.json.decode<Preferences>("{\"light\":true}")?
+    assert legacy.audio_lang == "eng" && legacy.sub_lang == "eng" && legacy.sub_delay_ms == 0
+    for code in ["", "eng", "jpn", "spa", "fra", "deu", "kor", "por", "ita", "rus", "ara", "zho"] {
+        assert valid_audio_lang(code)
+        assert valid_sub_lang(code)
+    }
+    assert valid_sub_lang("off")
+    assert !valid_audio_lang("off")
+    assert !valid_audio_lang("xx")
+    assert !valid_audio_lang("ENG")
+    assert !valid_sub_lang("fre")
+    assert lang_label("eng") == "English" && lang_label("") == "Default" && lang_label("off") == "Off"
+    assert lang_label("jpn") == "Japanese" && lang_label("zho") == "Chinese"
+    let audio_cycle: Vec<str> = ["eng", "jpn", "spa", "fra", "deu", "kor", "por", "ita", "rus", "ara", "zho", ""]
+    for i in 0..audio_cycle.len() {
+        assert next_audio_lang(audio_cycle[i]) == audio_cycle[(i + 1) % audio_cycle.len()]
+    }
+    assert next_audio_lang("bogus") == "eng"
+    let sub_cycle: Vec<str> = ["eng", "jpn", "spa", "fra", "deu", "kor", "por", "ita", "rus", "ara", "zho", "off", ""]
+    for i in 0..sub_cycle.len() {
+        assert next_sub_lang(sub_cycle[i]) == sub_cycle[(i + 1) % sub_cycle.len()]
+    }
+    assert next_sub_lang("eng") == "jpn" && next_sub_lang("off") == ""
+    assert valid_sub_delay_ms(0) && valid_sub_delay_ms(-60000) && valid_sub_delay_ms(60000)
+    assert !valid_sub_delay_ms(-60001) && !valid_sub_delay_ms(60001)
+    assert sub_delay_label(0) == "0 ms" && sub_delay_label(500) == "+500 ms" && sub_delay_label(-250) == "-250 ms"
+    assert next_sub_delay(0) == 500 && next_sub_delay(2000) == -2000 && next_sub_delay(123) == 0
+    let saved = std.json.decode<Preferences>("{\"audio_lang\":\"jpn\",\"sub_lang\":\"off\",\"sub_delay_ms\":-500}")?
+    assert saved.audio_lang == "jpn" && saved.sub_lang == "off" && saved.sub_delay_ms == -500
 }
 
 test "add-on configure URLs only allow HTTPS or loopback HTTP" {

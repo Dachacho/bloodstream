@@ -25,6 +25,9 @@ pub struct Options {
     pub max_dl_kbps: u64 = 0
     pub max_ul_kbps: u64 = 0
     pub net_interface: str = ""
+    pub audio_lang: str = ""
+    pub sub_lang: str = ""
+    pub sub_delay_ms: i64 = 0
     pub headers: Vec<Header> = []
     pub not_web_ready: bool = false
     pub stdin_config: bool = false
@@ -130,6 +133,105 @@ pub fn validate_interface(value: str) fails { UsageError } {
         }
         k += 1
     }
+}
+
+pub const MAX_SUB_DELAY_MS: i64 = 60000
+
+priv fn known_lang_code(code: str) -> bool {
+    match code {
+        "eng" | "en" | "jpn" | "ja" | "spa" | "es" | "fra" | "fre" | "fr"
+        | "deu" | "ger" | "de" | "kor" | "ko" | "por" | "pt" | "ita" | "it"
+        | "rus" | "ru" | "ara" | "ar" | "zho" | "chi" | "zh" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_lang_list(value: str, label: str) fails { UsageError } {
+    let parts = value.split(",")
+    for raw in parts {
+        let code = std.text.ascii_lower_str(raw.trim())
+        if code.is_empty() || !known_lang_code(code) {
+            fail UsageError { message: "unsupported $label: ${raw.trim()}" }
+        }
+    }
+}
+
+/// Validates an audio language preference: empty, a known code, or a comma list.
+pub fn validate_audio_lang(value: str) fails { UsageError } {
+    if value.is_empty() { return }
+    validate_lang_list(value, "audio language")?
+}
+
+/// Validates a subtitle language preference: like audio, plus standalone "off".
+pub fn validate_sub_lang(value: str) fails { UsageError } {
+    if value.is_empty() { return }
+    if value == "off" { return }
+    validate_lang_list(value, "subtitle language")?
+}
+
+pub fn validate_sub_delay_ms(value: i64) fails { UsageError } {
+    if value < -MAX_SUB_DELAY_MS || value > MAX_SUB_DELAY_MS {
+        fail UsageError {
+            message: "subtitle delay must be between -${MAX_SUB_DELAY_MS} and ${MAX_SUB_DELAY_MS} ms: $value"
+        }
+    }
+}
+
+priv fn parse_sub_delay(raw: str) -> i64 fails { UsageError } {
+    let value: i64 = try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail UsageError { message: "invalid subtitle delay: $raw" },
+    }
+    validate_sub_delay_ms(value)?
+    value
+}
+
+priv fn lang_pair(code: str) -> (str, str) {
+    match code {
+        "eng" | "en" => ("eng", "en"),
+        "jpn" | "ja" => ("jpn", "ja"),
+        "spa" | "es" => ("spa", "es"),
+        "fra" | "fre" | "fr" => ("fra", "fr"),
+        "deu" | "ger" | "de" => ("deu", "de"),
+        "kor" | "ko" => ("kor", "ko"),
+        "por" | "pt" => ("por", "pt"),
+        "ita" | "it" => ("ita", "it"),
+        "rus" | "ru" => ("rus", "ru"),
+        "ara" | "ar" => ("ara", "ar"),
+        "zho" | "chi" | "zh" => ("zho", "zh"),
+        _ => ("", ""),
+    }
+}
+
+/// Expands accepted language tokens into mpv `alang`/`slang` lists, pairing
+/// ISO 639-2/B names with common 2-letter tags (e.g. eng -> "eng,en").
+pub fn mpv_language_list(value: str) -> str {
+    let out = Vec.new<str>()
+    for raw in value.split(",") {
+        let code = std.text.ascii_lower_str(raw.trim())
+        if code.is_empty() { continue }
+        let pair = lang_pair(code)
+        if pair.0.is_empty() { continue }
+        if !out.contains(pair.0) { out.push(pair.0) }
+        if !pair.1.is_empty() && !out.contains(pair.1) { out.push(pair.1) }
+    }
+    std.text.join(out, ",")
+}
+
+/// Formats milliseconds as mpv's `sub-delay` seconds without float noise.
+pub fn mpv_sub_delay(ms: i64) -> str {
+    if ms == 0 { return "0" }
+    let negative = ms < 0
+    let abs = if negative { -ms } else { ms }
+    let whole = abs / 1000
+    let frac = abs % 1000
+    let sign = if negative { "-" } else { "" }
+    if frac == 0 { return "${sign}${whole}" }
+    let padded = if frac < 10 { "00${frac}" } else if frac < 100 { "0${frac}" } else { "${frac}" }
+    let text = "${sign}${whole}.${padded}"
+    while text.ends_with("0") && text.len() > 2 {
+        text = text[0..text.len() - 1].clone()
+    }
+    text
 }
 
 /// Rejects malformed or unsupported playback sources before touching the engine.
@@ -263,6 +365,26 @@ pub fn parse(args: [str]) -> Options fails { UsageError } {
             i += 2
             continue
         }
+        if arg == "--audio-lang" {
+            let value = value_after(args, i, arg)?
+            validate_audio_lang(value)?
+            opts.audio_lang = value
+            i += 2
+            continue
+        }
+        if arg == "--sub-lang" {
+            let value = value_after(args, i, arg)?
+            validate_sub_lang(value)?
+            opts.sub_lang = value
+            i += 2
+            continue
+        }
+        if arg == "--sub-delay-ms" {
+            let raw = value_after(args, i, arg)?
+            opts.sub_delay_ms = parse_sub_delay(raw)?
+            i += 2
+            continue
+        }
         if arg.starts_with("-") {
             fail UsageError { message: "unknown option: $arg" }
         }
@@ -308,12 +430,18 @@ priv fn validate_stdin_config(move opts: Options) -> Options fails { UsageError 
         max_dl_kbps,
         max_ul_kbps,
         net_interface,
+        audio_lang,
+        sub_lang,
+        sub_delay_ms,
         headers,
         not_web_ready,
         stdin_config: _ignored,
     } = move opts
     validate_source(source)?
     validate_interface(net_interface)?
+    validate_audio_lang(audio_lang)?
+    validate_sub_lang(sub_lang)?
+    validate_sub_delay_ms(sub_delay_ms)?
     if !std.f64.is_finite(start) || start < 0.0 {
         fail UsageError { message: "start time must be a finite non-negative number" }
     }
@@ -350,6 +478,9 @@ priv fn validate_stdin_config(move opts: Options) -> Options fails { UsageError 
         max_dl_kbps: max_dl_kbps,
         max_ul_kbps: max_ul_kbps,
         net_interface: net_interface,
+        audio_lang: audio_lang,
+        sub_lang: sub_lang,
+        sub_delay_ms: sub_delay_ms,
         headers: clean_headers,
         not_web_ready: not_web_ready,
         stdin_config: false,
