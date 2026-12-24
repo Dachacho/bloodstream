@@ -9,7 +9,7 @@ Package {
             lib_dirs: ["build"]
             ld_flags: ["-L/opt/homebrew/lib"]
             libs: ["engine", "scheduler", "mpv", "torrent-rasterbar", "c++"]
-            frameworks: ["AppKit", "Foundation"]
+            frameworks: ["AppKit", "Foundation", "MediaPlayer"]
         }
     }
 }

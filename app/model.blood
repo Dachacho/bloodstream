@@ -136,6 +136,12 @@ pub struct Preferences {
     pub autoplay: bool = false
     pub quality: u64 = 0
     pub reduce_motion: bool = false
+    // 0 = System, 1 = Dark, 2 = Light. Legacy settings without theme_mode
+    // migrate their `light` value through decode_preferences.
+    pub theme_mode: u64 = 0
+    // 0 = System, 1 = Full, 2 = Reduced. Legacy settings without motion_mode
+    // migrate their `reduce_motion` value through decode_preferences.
+    pub motion_mode: u64 = 0
     // 0 Balanced, 1 Strict, 2 Off. A missing field from older settings means
     // Balanced, matching the default ranking engine behaviour.
     pub safety: u64 = 0
@@ -176,6 +182,9 @@ pub struct State {
     pub elapsed_ms: u64 = 0
     pub animate_until: u64 = 0
     pub reduced: bool = false
+    // Last queried macOS appearance defaults, used when cycling back to System.
+    pub system_light: bool = false
+    pub system_reduced: bool = false
     pub play_percent: f32 = 0.0
     pub stage: Stage = Stage {}
     pub display_face: u8 = ui.FACE_BOLD
@@ -345,6 +354,153 @@ pub fn valid_interface(value: str) -> bool {
     true
 }
 
+priv fn json_has_field(json: str, key: str) -> bool {
+    let value: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(std.bytes.of_str(json), 64)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if value is .Some(parsed) {
+        match parsed {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    if keys[i] == key { return true }
+                }
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Decodes preferences while migrating legacy settings files that predate
+/// `theme_mode`/`motion_mode` but already contain `light`/`reduce_motion`.
+/// Missing files and partial JSON without either field keep System defaults.
+pub fn decode_preferences(json: str) -> Preferences {
+    let prefs = std.json.decode<Preferences>(json) ?? Preferences {}
+    let has_theme = json_has_field(json, "theme_mode")
+    let has_motion = json_has_field(json, "motion_mode")
+    if !has_theme && json_has_field(json, "light") {
+        prefs.theme_mode = if prefs.light { 2u64 } else { 1u64 }
+    } else if has_theme && prefs.theme_mode == 0u64 {
+        // Ignore the legacy mirror in System mode so a saved effective value
+        // never overrides the next system appearance query.
+        prefs.light = false
+    }
+    if !has_motion && json_has_field(json, "reduce_motion") {
+        prefs.motion_mode = if prefs.reduce_motion { 2u64 } else { 1u64 }
+    } else if has_motion && prefs.motion_mode == 0u64 {
+        prefs.reduce_motion = false
+    }
+    if prefs.theme_mode > 2u64 { prefs.theme_mode = 0u64 }
+    if prefs.motion_mode > 2u64 { prefs.motion_mode = 0u64 }
+    prefs
+}
+
+pub fn effective_light(prefs: Preferences, system_light: bool) -> bool {
+    match prefs.theme_mode {
+        1u64 => false,
+        2u64 => true,
+        _ => prefs.light || system_light,
+    }
+}
+
+pub fn effective_reduced(prefs: Preferences, system_reduced: bool) -> bool {
+    match prefs.motion_mode {
+        1u64 => false,
+        2u64 => true,
+        _ => prefs.reduce_motion || system_reduced,
+    }
+}
+
+pub fn next_theme_mode(mode: u64) -> u64 {
+    match mode { 0u64 => 1u64, 1u64 => 2u64, _ => 0u64 }
+}
+
+pub fn next_motion_mode(mode: u64) -> u64 {
+    match mode { 0u64 => 1u64, 1u64 => 2u64, _ => 0u64 }
+}
+
+pub fn theme_mode_label(mode: u64, effective: bool) -> str {
+    if mode == 1u64 { return "Dark" }
+    if mode == 2u64 { return "Light" }
+    if effective { "System (Light)" } else { "System (Dark)" }
+}
+
+pub fn motion_mode_label(mode: u64, effective: bool) -> str {
+    if mode == 1u64 { return "Full" }
+    if mode == 2u64 { return "Reduced" }
+    if effective { "System (Reduced)" } else { "System (Full)" }
+}
+
+/// `defaults read -g AppleInterfaceStyle` prints `Dark` in dark mode and fails
+/// with no output when the key is absent (light mode). Unknown text falls back
+/// to dark; process/I/O failures are handled by query_system_light.
+pub fn parse_interface_style(output: str) -> bool {
+    let value = std.text.ascii_lower_str(output.trim())
+    if value == "dark" { return false }
+    if value == "light" || value.is_empty() { return true }
+    false
+}
+
+/// `defaults read com.apple.universalaccess reduceMotion` prints `1` when
+/// reduced motion is on and `0`/absent otherwise. Unknown text falls back to
+/// full motion.
+pub fn parse_reduce_motion(output: str) -> bool {
+    let value = std.text.ascii_lower_str(output.trim())
+    value == "1" || value == "true" || value == "yes" || value == "on"
+}
+
+/// Queries macOS appearance with fixed argv (never a shell). Falls back to
+/// dark when the defaults tool or key cannot be read for any other reason.
+pub fn query_system_light() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/defaults")
+    std.sys.arg(mut cmd, "read")
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "AppleInterfaceStyle")
+    std.sys.timeout(mut cmd, 2000000000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let timed_out = out.timed_out
+    let stdout = out.stdout.clone()
+    let stderr = std.text.ascii_lower_str(out.stderr)
+    let missing_key = stderr.contains("does not exist") || stderr.contains("not found")
+    if timed_out { return false }
+    match out.status {
+        .Code { code } => {
+            if code == 0u8 { return parse_interface_style(stdout) }
+            if missing_key { return true }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Queries the macOS Reduce Motion accessibility default with fixed argv.
+/// Missing key, tool failure and timeouts all fall back to full motion.
+pub fn query_system_reduce_motion() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/defaults")
+    std.sys.arg(mut cmd, "read")
+    std.sys.arg(mut cmd, "com.apple.universalaccess")
+    std.sys.arg(mut cmd, "reduceMotion")
+    std.sys.timeout(mut cmd, 2000000000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let timed_out = out.timed_out
+    let stdout = out.stdout.clone()
+    if timed_out { return false }
+    match out.status {
+        .Code { code } => if code == 0u8 { parse_reduce_motion(stdout) } else { false },
+        _ => false,
+    }
+}
+
 pub fn rank_prefs(prefs: Preferences) -> RankPrefs {
     let safety = match prefs.safety {
         1 => Safety.Strict,
@@ -453,6 +609,64 @@ pub fn personalize(mut items: Vec<Item>, records: Vec<Record>) -> bool {
         score
     }
     true
+}
+
+test "theme and motion modes resolve system defaults and migrate legacy settings" {
+    let fresh = decode_preferences("{}")
+    assert fresh.theme_mode == 0 && fresh.motion_mode == 0
+    assert effective_light(fresh, false) == false
+    assert effective_light(fresh, true) == true
+    assert effective_reduced(fresh, false) == false
+    assert effective_reduced(fresh, true) == true
+
+    let legacy_light = decode_preferences("{\"light\":true,\"reduce_motion\":true,\"autoplay\":true}")
+    assert legacy_light.light && legacy_light.reduce_motion && legacy_light.autoplay
+    assert legacy_light.theme_mode == 2 && legacy_light.motion_mode == 2
+    assert effective_light(legacy_light, false) && effective_reduced(legacy_light, false)
+
+    let legacy_dark = decode_preferences("{\"light\":false,\"reduce_motion\":false}")
+    assert legacy_dark.theme_mode == 1 && legacy_dark.motion_mode == 1
+    assert !effective_light(legacy_dark, true) && !effective_reduced(legacy_dark, true)
+
+    let raw_legacy = std.json.decode<Preferences>("{\"light\":true,\"reduce_motion\":true}")?
+    assert raw_legacy.theme_mode == 0 && raw_legacy.motion_mode == 0
+    assert effective_light(raw_legacy, false) && effective_reduced(raw_legacy, false)
+
+    let explicit = decode_preferences("{\"theme_mode\":1,\"motion_mode\":1}")
+    assert !effective_light(explicit, true) && !effective_reduced(explicit, true)
+    let light = decode_preferences("{\"theme_mode\":2,\"motion_mode\":2,\"light\":false,\"reduce_motion\":false}")
+    assert effective_light(light, false) && effective_reduced(light, false)
+    let system_override = decode_preferences("{\"theme_mode\":0,\"motion_mode\":0,\"light\":true,\"reduce_motion\":true}")
+    assert !effective_light(system_override, false) && !effective_reduced(system_override, false)
+    let invalid = decode_preferences("{\"theme_mode\":99,\"motion_mode\":99}")
+    assert invalid.theme_mode == 0 && invalid.motion_mode == 0
+}
+
+test "appearance and reduce motion cycle through system, explicit choices" {
+    assert next_theme_mode(0) == 1 && next_theme_mode(1) == 2 && next_theme_mode(2) == 0
+    assert next_motion_mode(0) == 1 && next_motion_mode(1) == 2 && next_motion_mode(2) == 0
+    assert theme_mode_label(0, false) == "System (Dark)"
+    assert theme_mode_label(0, true) == "System (Light)"
+    assert theme_mode_label(1, true) == "Dark"
+    assert theme_mode_label(2, false) == "Light"
+    assert motion_mode_label(0, false) == "System (Full)"
+    assert motion_mode_label(0, true) == "System (Reduced)"
+    assert motion_mode_label(1, true) == "Full"
+    assert motion_mode_label(2, false) == "Reduced"
+}
+
+test "macOS defaults output parsing is safe and falls back" {
+    assert !parse_interface_style("Dark\n")
+    assert !parse_interface_style(" dark ")
+    assert parse_interface_style("Light\n")
+    assert parse_interface_style("")
+    assert !parse_interface_style("Unexpected")
+    assert parse_reduce_motion("1\n")
+    assert parse_reduce_motion(" true ")
+    assert parse_reduce_motion("YES")
+    assert !parse_reduce_motion("0\n")
+    assert !parse_reduce_motion("")
+    assert !parse_reduce_motion("unexpected")
 }
 
 test "local discovery favors related, unseen titles" {

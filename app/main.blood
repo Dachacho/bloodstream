@@ -124,8 +124,12 @@ priv fn run(mut rt: Runtime, capture: str, route: str, select: Option<u64>) -> u
     } else { .Headless { scale: .Scale1x } }
     let s = State {}
     let json = std.sys.Fs.read_text("${rt.root}/settings.json") ?? "{}"
-    s.prefs = std.json.decode<Preferences>(json) ?? Preferences {}
+    s.prefs = decode_preferences(json)
     if !valid_interface(s.prefs.net_interface) { s.prefs.net_interface = "" }
+    if s.prefs.theme_mode == 0 { s.system_light = query_system_light() }
+    if s.prefs.motion_mode == 0 { s.system_reduced = query_system_reduce_motion() }
+    s.prefs.light = effective_light(s.prefs, s.system_light)
+    s.prefs.reduce_motion = effective_reduced(s.prefs, s.system_reduced)
     let sh = ui.Window.open(1200.0, 812.0, "Bloodstream", if s.prefs.light { .Light } else { .Dark }, mode)
     if !sh.is_open() { return 2 }
     defer sh.close()
