@@ -129,6 +129,7 @@ test "stream normalization handles direct URLs, magnets, infoHash sources and ra
     assert torrent.item.source == "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&tr=udp%3A%2F%2Ftracker.two%3A80%2Fannounce"
     assert torrent.item.index == 2
     assert torrent.score > direct.score
+    assert !torrent.item.source.contains("opentrackr")
     assert direct.score > (normalize_stream(test_json("{\"name\":\"480p\",\"url\":\"https://cdn.example/sd.mp4\"}"), "tag") ?? direct).score
     assert normalize_stream(test_json("{\"name\":\"Bad\",\"url\":\"ftp://bad/x\"}"), "tag") is .None
     assert normalize_infohash("0123456789abcdef0123456789abcdef01234567") is .Some(h) && h == "0123456789abcdef0123456789abcdef01234567"
@@ -143,6 +144,21 @@ test "magnet parsing decodes trackers and rejects missing hash" {
     assert m.trackers.len() == 1
     assert m.trackers[0] == "udp://a:80/announce"
     assert parse_magnet("magnet:?dn=NoHash") is .None
+}
+
+test "bare info hashes and trackerless magnets get fallback peer discovery" {
+    let hash_v = test_json("{\"name\":\"Bare\",\"infoHash\":\"0123456789ABCDEF0123456789ABCDEF01234567\",\"fileIdx\":1}")
+    let bare = normalize_stream(hash_v, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert bare.item.index == 1
+    let parsed = parse_magnet(bare.item.source) ?? Magnet { info_hash: "", trackers: [], display_name: "" }
+    assert parsed.info_hash == "0123456789abcdef0123456789abcdef01234567"
+    assert parsed.trackers.len() == 4
+    assert parsed.trackers.contains("udp://tracker.opentrackr.org:1337/announce")
+
+    let magnet_v = test_json("{\"name\":\"Bare magnet\",\"url\":\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Film\"}")
+    let bare_magnet = normalize_stream(magnet_v, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert bare_magnet.item.source.contains("&dn=Film&tr=")
+    assert (parse_magnet(bare_magnet.item.source) ?? Magnet { info_hash: "", trackers: [], display_name: "" }).trackers.len() == 4
 }
 
 test "subtitle URLs require clean HTTPS and subtitle titles include provider" {

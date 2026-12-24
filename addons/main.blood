@@ -1257,6 +1257,20 @@ priv fn append_unique(mut xs: Vec<str>, value: str) {
     }
 }
 
+// Many Stremio stream add-ons publish only an info hash. DHT alone can leave
+// those entries stalled; the fallback trackers restore peer discovery. They
+// are only attached when the add-on supplied no sources of its own.
+priv fn add_fallback_trackers(mut source_list: Vec<str>) {
+    if !source_list.is_empty() { return }
+    let trackers: Vec<str> = [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+    ]
+    for tracker in trackers { append_unique(mut source_list, tracker) }
+}
+
 priv fn magnet_from_hash(info_hash: str, sources: Vec<str>) -> str {
     let m = "magnet:?xt=urn:btih:${info_hash}"
     for source in sources {
@@ -1363,6 +1377,13 @@ priv fn normalize_stream(raw: std.json.Value, tag: str) -> Option<StreamRow> {
                 torrent = true
                 for s in raw_sources { append_unique(mut source_list, s) }
                 for tr in m.trackers { append_unique(mut source_list, tr) }
+                if source_list.is_empty() {
+                    add_fallback_trackers(mut source_list)
+                    for tracker in source_list {
+                        source.push("&tr=")
+                        source.push(pct_encode(tracker, false))
+                    }
+                }
             },
             .None => {}
         }
@@ -1375,6 +1396,7 @@ priv fn normalize_stream(raw: std.json.Value, tag: str) -> Option<StreamRow> {
                 info_hash = h
                 torrent = true
                 for s in raw_sources { append_unique(mut source_list, s) }
+                add_fallback_trackers(mut source_list)
                 source = magnet_from_hash(info_hash, source_list)
             },
             .None => return .None,
