@@ -6,6 +6,7 @@
 #include <mpv/client.h>
 #include <mpv/stream_cb.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -25,9 +26,11 @@ bool windowed;
 
 // Media keys and Now Playing are only wired in windowed mode. Command handlers
 // can run on arbitrary threads, so every handler submits an async mpv command
-// while holding command_mutex; bs_destroy() removes the targets and takes the
-// same lock around mpv_terminate_destroy() so in-flight handlers cannot race.
+// while holding command_mutex. bs_destroy() only takes that lock to detach the
+// mpv handle; it never holds the lock while pumping AppKit events, so a media
+// command dispatched on the main thread cannot deadlock shutdown.
 std::mutex command_mutex;
+std::atomic<bool> destroying{false};
 std::string media_title;
 bool paused;
 bool now_playing_active;
@@ -58,7 +61,7 @@ int withEvents(int (^operation)()) {
 
 void sendMpvCommand(const std::vector<std::string> &parts) {
     std::lock_guard<std::mutex> lock(command_mutex);
-    if (!mpv) return;
+    if (destroying.load() || !mpv) return;
     std::vector<const char *> args;
     args.reserve(parts.size() + 1);
     for (const auto &part : parts) args.push_back(part.c_str());
@@ -197,6 +200,7 @@ int bs_init(uint32_t headless) {
             [NSApp activate];
         }
     }
+    destroying.store(false);
     mpv = mpv_create();
     if (mpv && std::getenv("BLOODSTREAM_DEBUG")) mpv_request_log_messages(mpv,"warn");
     if (windowed && mpv) setupRemoteCommands();
@@ -333,12 +337,17 @@ uint64_t bs_message(void *out, size_t len) {
 }
 void bs_destroy() {
     teardownRemoteCommands();
+    destroying.store(true);
     if (stream) stream->cancel();
+    mpv_handle *local_mpv = nullptr;
     {
         std::lock_guard<std::mutex> lock(command_mutex);
-        if (mpv) withEvents(^int { mpv_terminate_destroy(mpv); return 0; });
+        local_mpv = mpv;
         mpv = nullptr;
     }
+    // Do not hold command_mutex across withEvents(): pumping AppKit here can
+    // dispatch a media-key handler that needs the same mutex.
+    if (local_mpv) withEvents(^int { mpv_terminate_destroy(local_mpv); return 0; });
     stream.reset();
 }
 }

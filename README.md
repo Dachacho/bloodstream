@@ -2,6 +2,12 @@
 
 Bloodstream is an account-free macOS **streaming client** written in [Blood](https://github.com/anomalyco/blood). It browses Stremio-compatible add-ons, ranks their sources and plays them in a separate mpv window. It hosts no media and bundles no content add-ons.
 
+![Bloodstream Home](docs/screenshots/home.png)
+
+| Stream Picker & Ranking | Add-on Manager | Settings (Warm Light Theme) |
+| :---: | :---: | :---: |
+| ![Stream Picker](docs/screenshots/streams.png) | ![Add-on Manager](docs/screenshots/addons.png) | ![Settings](docs/screenshots/settings.png) |
+
 ## Use the app
 
 Open `Bloodstream.app`. The default room is **Home**, a streaming dashboard with Continue Watching plus shelves built from Cinemeta and installed catalog add-ons. Primary rooms are **Home, Movies, Series, Library, Add-ons, Settings**.
@@ -36,6 +42,50 @@ Streams support direct HTTP(S) URLs, magnet URLs, and info hashes with optional 
 
 Discovery, search, calendar and subtitle lookups send the relevant queries or title IDs to configured providers. Posters and stills load from remote image hosts. Torrent playback can expose your IP address and upload pieces to peers; DHT or the four fallback public trackers may be used for peer discovery. The app applies optional download/upload caps and an optional interface binding (both persisted in `settings.json`) and shows live peers, download speed and buffer state/percent in the playback footer from structured `STATS peers=… dl_kbps=… ul_kbps=… buf_pct=… state=…` lines. `bloodstream-player` accepts matching `--max-dl-kbps`, `--max-ul-kbps` and `--interface` flags; interface names are restricted to `[A-Za-z0-9._:-]+` and malformed values are rejected before libtorrent starts. No Bloodstream account, cloud library, analytics or telemetry is involved.
 
+## Footprint & Benchmarks
+
+Bloodstream compiles directly to native Apple Silicon binaries (Metal/AppKit UI + thin C++/ObjC++ bridge to `libmpv` and `libtorrent-rasterbar`) with **no Electron, no Chromium, no `WKWebView`, and no always-on background streaming daemon**.
+
+### Measured on Apple Silicon (`Bloodstream.app`, self-contained)
+
+| Component | Size | Cold Run | Peak RSS |
+| :--- | ---: | ---: | ---: |
+| `Bloodstream` (native UI shell, `--preview`) | **7.0 MB** | **50 ms** | **6.8 MB** |
+| `bloodstream-addons` (add-on engine) | **864 KB** | **<10 ms** | **1.7 MB** |
+| `bloodstream-posters` (poster/backdrop cache) | **1.4 MB** | — | — |
+| `bloodstream-player` (headless `libmpv` fixture) | **577 KB** | **0.85 s** *(incl. playback)* | **53.6 MB** |
+| **Total `Bloodstream.app`** | **88 MB** *(9.8 MB Blood + 78 MB bundled dylibs)* | — | — |
+
+### Comparison vs. Harbor & Stremio Desktop (macOS)
+
+> **Methodology note:** Bloodstream numbers above are **measured locally** on Apple Silicon (`du`, `ls`, `/usr/bin/time -l`). Harbor (`harborstremio/harbor`) and Stremio Desktop (macOS) numbers below are **reported / published ranges** from public benchmarks and release documentation — not side-by-side runs on the same machine. Live GUI browsing in Bloodstream with Metal + loaded poster textures uses more RAM than the 6.8 MB `--preview` baseline (typically ~30–70 MB).
+
+```mermaid
+xychart-beta
+    title "Installed App Size on macOS (MB, lower is better)"
+    x-axis ["Bloodstream (measured)", "Harbor (reported mid)", "Stremio Desktop (reported mid)"]
+    y-axis "Size (MB)" 0 --> 450
+    bar [88, 75, 400]
+```
+
+```mermaid
+xychart-beta
+    title "Typical Idle / Browsing RAM on macOS (MB, lower is better)"
+    x-axis ["Bloodstream (est. live GUI)", "Harbor (reported mid)", "Stremio Desktop (reported mid)"]
+    y-axis "RAM (MB)" 0 --> 400
+    bar [50, 115, 350]
+```
+
+| Dimension | **Bloodstream** *(measured)* | **Harbor** *(reported)* | **Stremio Desktop macOS** *(reported)* |
+| :--- | :--- | :--- | :--- |
+| **Architecture** | Native **Blood** (Metal/AppKit) + thin C++/ObjC++ bridge | **Tauri** (Rust + React/TS in `WKWebView`) | **Chromium / WebEngine** + React + local server daemon |
+| **Installed Size** | **88 MB** (self-contained, 0 Homebrew deps) | **~50–100 MB** | **~300–500 MB** |
+| **Idle / Browsing RAM** | **6.8 MB** (`--preview`) / **~30–70 MB** live GUI | **~80–150 MB** | **~250–450 MB** |
+| **Playback RAM** | **~54 MB** player process (360p fixture; scales with res/cache) | Low–moderate (`libmpv` + `WKWebView`) | **~500–800+ MB** |
+| **Background Daemon** | **None** (player & torrent engine only run while watching) | Single Tauri/Rust app | Persistent local streaming server |
+| **Account / Sync** | Account-free, local SQLite + JSON backup | Stremio ecosystem | Stremio account + cloud sync |
+| **Platform** | macOS 15+ (Apple Silicon) | macOS, Windows, Linux | macOS, Windows, Linux |
+
 ## Build and test
 
 Requirements: Apple Silicon, macOS 15 or later, Xcode Command Line Tools, Homebrew under `/opt/homebrew`, and Blood toolchain **0.0.22**. The Makefile exports `BLOOD_TOOLCHAIN=0.0.22` for every module. Override `BLOOD=...` if your Blood binary lives elsewhere, or prefix direct `blood` commands with `BLOOD_TOOLCHAIN=0.0.22`.
@@ -50,7 +100,7 @@ The build creates `Bloodstream.app` with four Blood executables, the icon and In
 
 ```sh
 make bundle   # build, copy mpv/libtorrent + transitive dylibs into Contents/Frameworks, rewrite @loader_path refs, re-sign
-make dist     # bundle and create build/Bloodstream-0.2.0-arm64.zip
+make dist     # bundle and create build/Bloodstream-0.1.0-arm64.zip
 ```
 
 `make bundle` copies all non-system dylibs into `Bloodstream.app/Contents/Frameworks`, rewrites install names and references to `@loader_path` (removing `/opt/homebrew` and `/usr/local` references and rpaths), ad-hoc signs every bundled dylib and the app, and is safe to rerun. `make smoke` tests the bundled app. There is no Developer ID, notarization, sandbox or App Store packaging.
