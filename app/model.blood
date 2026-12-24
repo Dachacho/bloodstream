@@ -56,6 +56,42 @@ pub struct HomeFeed {
     pub shelves: Vec<Shelf> = []
 }
 
+@derive(std.Json)
+pub struct CatalogExtra {
+    pub name: str = ""
+    pub is_required: bool = false
+    pub options: Vec<str> = []
+}
+
+// Catalog metadata returned by `bloodstream-addons ROOT catalogs "" ""`.
+// Missing fields from older manifests keep sensible empty defaults.
+@derive(std.Json)
+pub struct CatalogInfo {
+    pub addon_id: str = ""
+    pub addon_name: str = ""
+    pub addon_url: str = ""
+    pub r#type: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    pub genres: Vec<str> = []
+    pub search: bool = false
+    pub genre: bool = false
+    pub required_extras: Vec<str> = []
+    pub other_extras: Vec<str> = []
+    pub extras: Vec<CatalogExtra> = []
+    pub extra_supported: Vec<str> = []
+    pub extra_required: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct BrowseRequest {
+    pub addon: str = ""
+    pub catalog: str = ""
+    pub search: str = ""
+    pub genre: str = ""
+    pub skip: u64 = 0
+}
+
 @derive(Copy, Eq)
 pub struct ArtSlot {
     pub shelf: u64 = 0
@@ -74,6 +110,18 @@ pub struct Page {
     pub feature: u64 = 0
     pub shelf_title: str = ""
     pub shelf_addon: str = ""
+    // Unified search keeps the unfiltered result set so the type pills can
+    // switch between All / Movies / Series without another network request.
+    pub search_all: Vec<Item> = []
+    pub search_type: str = ""
+    // Catalog genre filter state and the shelf metadata needed to resolve
+    // genre chips back to the relevant catalog metadata.
+    pub genre: str = ""
+    pub shelf_type: str = ""
+    pub shelf_catalog_id: str = ""
+    pub shelf_items: Vec<Item> = []
+    // Keys currently marked finished, refreshed whenever the room is shown.
+    pub watched_keys: Vec<str> = []
 }
 
 pub struct Card {
@@ -117,6 +165,12 @@ pub enum Msg {
     ToggleAddon(u64)
     MoveAddon { index: u64, up: bool }
     ConfigureAddon(u64)
+    SearchFilter(str)
+    Genre(str)
+    ToggleWatched
+    MarkSeasonWatched
+    ExportBackup
+    ImportBackup
 }
 
 @derive(std.Json, Copy)
@@ -164,6 +218,9 @@ pub struct State {
     pub stage: Stage = Stage {}
     pub display_face: u8 = ui.FACE_BOLD
     pub cache_bytes: u64 = 0
+    pub catalog_infos: Vec<CatalogInfo> = []
+    pub catalogs_loaded: bool = false
+    pub backup_status: str = ""
 }
 
 pub const BATCH: u64 = 36
@@ -349,6 +406,176 @@ test "add-on configure URLs only allow HTTPS or loopback HTTP" {
     assert !browser_url_valid("https://example.com/a b")
     assert !browser_url_valid("https://example.com/\nconfigure")
     assert !browser_url_valid("")
+}
+
+pub fn search_kind_value(raw: str) -> str {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t == "movie" || t == "movies" { return "movie" }
+    if t == "series" || t == "shows" { return "series" }
+    ""
+}
+
+pub fn search_kind_label(kind: str) -> str {
+    match search_kind_value(kind) {
+        "movie" => "Movies"
+        "series" => "Series"
+        _ => "All",
+    }
+}
+
+// Filter unified search rows by type and group Movies ahead of Series while
+// preserving provider order inside each group.
+pub fn filter_search_items(items: Vec<Item>, kind: str) -> Vec<Item> {
+    let k = search_kind_value(kind)
+    let movies = Vec.new<Item>()
+    let series = Vec.new<Item>()
+    let others = Vec.new<Item>()
+    for item in items {
+        let typ = std.text.ascii_lower_str(item.r#type.trim())
+        if k == "movie" && typ != "movie" { continue }
+        if k == "series" && typ != "series" { continue }
+        if typ == "movie" {
+            movies.push(item.clone())
+        } else if typ == "series" {
+            series.push(item.clone())
+        } else {
+            others.push(item.clone())
+        }
+    }
+    let out = Vec.new<Item>()
+    for item in move movies { out.push(item) }
+    for item in move series { out.push(item) }
+    for item in move others { out.push(item) }
+    out
+}
+
+priv fn append_unique_genre(mut out: Vec<str>, raw: str) {
+    let g = raw.trim()
+    if g.len() == 0 { return }
+    let lower = std.text.ascii_lower_str(g)
+    for existing in out {
+        if std.text.ascii_lower_str(existing.trim()) == lower { return }
+    }
+    out.push(g.clone())
+}
+
+pub fn catalog_info_genres(info: CatalogInfo) -> Vec<str> {
+    let out = Vec.new<str>()
+    for g in info.genres {
+        append_unique_genre(mut out, g)
+    }
+    for ex in info.extras {
+        if std.text.ascii_lower_str(ex.name.trim()) == "genre" {
+            for option in ex.options {
+                append_unique_genre(mut out, option)
+            }
+        }
+    }
+    out
+}
+
+// The catalog that browse will naturally choose for a room: the first catalog
+// that needs no required extras, falling back to the first declared catalog.
+pub fn primary_catalog_info(infos: Vec<CatalogInfo>, typ: str) -> Option<CatalogInfo> {
+    let t = std.text.ascii_lower_str(typ.trim())
+    let first_any: Option<CatalogInfo> = .None
+    for info in infos {
+        if info.r#type != t { continue }
+        if first_any.is_none() { first_any = .Some(info.clone()) }
+        if info.required_extras.is_empty() { return .Some(info.clone()) }
+    }
+    first_any
+}
+
+pub fn catalog_info_for(
+    infos: Vec<CatalogInfo>,
+    typ: str,
+    addon_hint: str,
+    catalog_hint: str,
+) -> Option<CatalogInfo> {
+    let t = std.text.ascii_lower_str(typ.trim())
+    let af = std.text.ascii_lower_str(addon_hint.trim())
+    let cf = catalog_hint.trim()
+    if af.len() == 0 && cf.len() == 0 {
+        return primary_catalog_info(infos, t)
+    }
+    let loose: Option<CatalogInfo> = .None
+    for info in infos {
+        if info.r#type != t { continue }
+        if cf.len() > 0 && info.id != cf { continue }
+        let addon_match = af.len() == 0 ||
+            std.text.ascii_lower_str(info.addon_name.trim()) == af ||
+            std.text.ascii_lower_str(info.addon_id.trim()) == af ||
+            std.text.ascii_lower_str(info.addon_url.trim()) == af
+        if addon_match { return .Some(info.clone()) }
+        if loose.is_none() { loose = .Some(info.clone()) }
+    }
+    loose
+}
+
+pub fn catalog_genres(
+    infos: Vec<CatalogInfo>,
+    typ: str,
+    addon_hint: str,
+    catalog_hint: str,
+) -> Vec<str> {
+    match catalog_info_for(infos, typ, addon_hint, catalog_hint) {
+        .Some(info) => catalog_info_genres(info),
+        .None => [],
+    }
+}
+
+pub fn page_catalog_genres(infos: Vec<CatalogInfo>, page: Page) -> Vec<str> {
+    if page.route == "shelf" {
+        return catalog_genres(infos, page.shelf_type, page.shelf_addon, page.shelf_catalog_id)
+    }
+    if catalog(page.route) {
+        return catalog_genres(infos, page.route, "", "")
+    }
+    []
+}
+
+pub fn local_filter_genre(items: Vec<Item>, genre: str) -> Vec<Item> {
+    let g = std.text.ascii_lower_str(genre.trim())
+    if g.len() == 0 { return items.clone() }
+    let out = Vec.new<Item>()
+    for item in items {
+        let found = false
+        for ng in item.genres {
+            if std.text.ascii_lower_str(ng.trim()) == g {
+                found = true
+                break
+            }
+        }
+        if found { out.push(item.clone()) }
+    }
+    out
+}
+
+pub fn browse_request(
+    addon_id: str,
+    catalog_id: str,
+    search: str,
+    genre: str,
+    skip: u64,
+) -> BrowseRequest {
+    BrowseRequest {
+        addon: addon_id.trim().clone(),
+        catalog: catalog_id.trim().clone(),
+        search: search.trim().clone(),
+        genre: genre.trim().clone(),
+        skip,
+    }
+}
+
+pub fn browse_request_json(
+    addon_id: str,
+    catalog_id: str,
+    search: str,
+    genre: str,
+    skip: u64,
+) -> str {
+    std.json.encode(browse_request(addon_id, catalog_id, search, genre, skip))
 }
 
 // Use only local genre matches. Keep the provider order for ties and put

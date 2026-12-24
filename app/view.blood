@@ -72,7 +72,7 @@ priv fn nav(mut v: ui.View<Msg>, p: Palette, route: str, icon: str, value: str, 
 priv fn section_of(s: State) -> str {
     let route = if s.back.is_empty() { s.page.route.clone() } else { s.back[0].route.clone() }
     if route == "library" || is_library_room(route) { return "library" }
-    if route == "shelf" || route == "link" { return "home" }
+    if route == "shelf" || route == "link" || route == "search" { return "home" }
     route
 }
 
@@ -115,6 +115,7 @@ priv fn heading(s: State) -> str {
         "home" => "Home"
         "movie" => "Movies"
         "series" => "Series"
+        "search" => "Search"
         "addons" => "Add-ons"
         "settings" => "Settings"
         "link" => "Stream URL"
@@ -142,19 +143,29 @@ priv fn toolbar(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
         if !s.back.is_empty() { tool(mut v, p, "back", "chevron.left", "Back", .Back) }
         label(mut v, "heading", heading(s), if compact { 22.0 } else { 26.0 }, ui.FACE_BOLD, p.ink)
         v.spacer("air", .Fill, .Hug)
-        if catalog(r) || is_library(r) {
+        if catalog(r) || is_library(r) || r == "home" || r == "search" {
             let shell = v.style(ui.Style { radius: 10.0, bg: .Some(p.panel) })
             let input = v.style(ui.Style { color: .Some(p.ink), bg: .Some(p.panel), font: face(13.5, ui.FACE_REGULAR), pad: ui.Insets.xy(4.0, 7.0) })
-            let hint = if r == "movie" { "Search movies" } else if r == "series" { "Search series" } else { "Search library" }
+            let hint = if r == "movie" {
+                "Search movies"
+            } else if r == "series" {
+                "Search series"
+            } else if r == "home" || r == "search" {
+                "Search movies & series"
+            } else {
+                "Search library"
+            }
             v.row("search", ui.Box { style: shell, w: .Fixed(std.num.min(350.0, width * 0.38)), h: .Fixed(37.0), align: .Center }) { mut v =>
                 tool(mut v, p, "find", "magnifyingglass", "", .Submit)
                 v.field(r, hint, s.field, ui.FieldSpec { style: input, h: .Fixed(34.0) }) { move text => .Edit(move text) }
-                if !s.field.is_empty() || !s.page.query.is_empty() { tool(mut v, p, "clear", "xmark.circle.fill", "", .Clear) }
+                let has_search = !s.field.is_empty() || !s.page.query.is_empty() ||
+                    (r == "search" && !s.page.search_type.is_empty())
+                if has_search { tool(mut v, p, "clear", "xmark.circle.fill", "", .Clear) }
             }
             tool(mut v, p, "refresh", "arrow.clockwise", "", .Refresh)
             let line = v.style(ui.Style { bg: .Some(p.line) })
             v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fixed(20.0), style: line })
-        } else if r == "home" || r == "addons" {
+        } else if r == "addons" {
             tool(mut v, p, "refresh", "arrow.clockwise", "", .Refresh)
         }
     }
@@ -218,6 +229,63 @@ priv fn page_controls(mut v: ui.View<Msg>, p: Palette, s: State) {
     }
 }
 
+priv fn genre_pill(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    text: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        radius: 14.0,
+        bg: .Some(if active { p.accent } else { p.panel }),
+        hover_bg: .Some(if active { p.accent } else { p.hover }),
+        pressed_opacity: .Some(0.72),
+        border_w: 1.0,
+        border: .Some(if active { p.accent } else { p.line }),
+        animate: true,
+    })
+    v.row(key, ui.Box {
+        w: .Hug, h: .Fixed(30.0), style: st, align: .Center, pad: ui.Insets.xy(12.0, 0.0),
+    }) { mut v =>
+        v.on_click(move msg)
+        label(mut v, "label", text, 12.5, ui.FACE_SEMIBOLD,
+            if active { rgb(255, 255, 255) } else { p.ink })
+    }
+}
+
+priv fn genre_chips(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
+    let genres = page_catalog_genres(s.catalog_infos.clone(), s.page)
+    let selected = s.page.genre.trim().clone()
+    if genres.is_empty() && selected.is_empty() { return }
+    let labels = Vec.new<str>()
+    labels.push("")
+    for g in genres { labels.push(g.clone()) }
+    let per: u64 = 6u64
+    let lines: u64 = (labels.len() + per - 1u64) / per
+    let selected_lower = std.text.ascii_lower_str(selected.clone())
+    v.col("genres", ui.Box { w: .Fixed(width), gap: 7.0 }) { mut v =>
+        for line in 0..lines {
+            v.row_ix(line, ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                let start = line * per
+                let end = std.num.min(labels.len(), start + per)
+                for i in start..end {
+                    let raw = labels[i].clone()
+                    let display = if raw.len() == 0 { "All" } else { short(raw.clone(), 20) }
+                    let active = if raw.len() == 0 {
+                        selected_lower.len() == 0
+                    } else {
+                        std.text.ascii_lower_str(raw.trim()) == selected_lower
+                    }
+                    let msg: Msg = if raw.len() == 0 || active { Msg.Genre("") } else { Msg.Genre(raw.clone()) }
+                    genre_pill(mut v, p, "chip${i}", display, active, move msg)
+                }
+            }
+        }
+    }
+}
+
 priv fn content(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
     let r = s.page.route
     if r == "home" {
@@ -232,6 +300,9 @@ priv fn content(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
         if s.loading {
             gallery_loading(mut v, p, s, width)
             return
+        }
+        if catalog(r) || r == "shelf" {
+            genre_chips(mut v, p, s, width)
         }
         if s.cards.is_empty() { empty_panel(mut v, p, s, width); return }
         if catalog(r) || !s.page.query.is_empty() {

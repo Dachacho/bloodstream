@@ -22,6 +22,66 @@ priv struct DbRecord {
     priv finished: bool
 }
 
+@derive(sql.Row)
+priv struct DbBackupRow {
+    priv key: str
+    priv title: str
+    priv data: str
+    priv position: u64
+    priv duration: u64
+    priv favorite: bool
+    priv finished: bool
+    priv played_order: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BackupRow {
+    pub key: str = ""
+    pub title: str = ""
+    pub data: str = "{}"
+    pub position: u64 = 0
+    pub duration: u64 = 0
+    pub favorite: bool = false
+    pub finished: bool = false
+    pub played_order: u64 = 0
+}
+
+// Wire format for `bloodstream-backup-v1.json`. Settings and add-ons stay as
+// their original JSON values so newer fields survive a backup round-trip.
+@derive(std.Json)
+pub struct BackupBundle {
+    pub version: u64 = 1
+    pub settings: std.json.Value = .Null
+    pub addons: std.json.Value = .Null
+    pub library: Vec<BackupRow> = []
+}
+
+@derive(std.Json)
+pub struct BackupAddon {
+    pub url: str = ""
+    pub manifest: str = ""
+    pub enabled: bool = true
+    pub configurable: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum BackupError {
+    Io,
+    InvalidJson,
+    UnsupportedVersion,
+    InvalidSchema,
+    Database,
+}
+
+pub struct BackupApplied {
+    pub rows: u64 = 0
+    pub addons_count: u64 = 0
+    pub prefs: Preferences = Preferences {}
+}
+
+pub const BACKUP_VERSION: u64 = 1
+pub const BACKUP_FILENAME: str = "Bloodstream-Backup.json"
+
 priv const SCHEMA: str = """
     CREATE TABLE IF NOT EXISTS items (
         key TEXT PRIMARY KEY NOT NULL,
@@ -41,6 +101,10 @@ priv const SAVE_UPDATE_SQL: str = "UPDATE items SET title = ?, data = ?, positio
 priv const SAVE_INSERT_SQL: str = "INSERT INTO items (key, title, data, position, duration, finished, favorite, played_order) VALUES (?, ?, ?, ?, ?, ?, 0, ?)"
 priv const TOGGLE_UPDATE_SQL: str = "UPDATE items SET favorite = 1 - favorite WHERE key = ?"
 priv const TOGGLE_INSERT_SQL: str = "INSERT INTO items (key, title, data, position, duration, finished, favorite, played_order) VALUES (?, ?, ?, 0, 0, 0, 1, 0)"
+priv const SET_FINISHED_UPDATE_SQL: str = "UPDATE items SET finished = ? WHERE key = ?"
+priv const SET_FINISHED_INSERT_SQL: str = "INSERT INTO items (key, title, data, position, duration, finished, favorite, played_order) VALUES (?, ?, ?, 0, 0, ?, 0, 0)"
+priv const BACKUP_UPDATE_SQL: str = "UPDATE items SET title = ?, data = ?, position = ?, duration = ?, finished = ?, favorite = ?, played_order = ? WHERE key = ?"
+priv const BACKUP_INSERT_SQL: str = "INSERT INTO items (key, title, data, position, duration, finished, favorite, played_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
 
 priv fn to_record(row: DbRecord) -> Record {
     Record {
@@ -203,4 +267,453 @@ priv fn remove_impl(path: str, key: str) needs { sql.Db } fails { sql.Error } {
 
 pub fn library_remove(path: str, key: str) -> bool needs { sql.Db } {
     !key.is_empty() && (try remove_impl(path, key)) is .Ok(_)
+}
+
+
+// ---- Watched / Unwatched ----
+
+priv fn set_finished_impl(
+    path: str,
+    key: str,
+    title: str,
+    data: str,
+    finished: bool,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = path
+    let changed = sql.exec(SET_FINISHED_UPDATE_SQL, [sql.bool(finished), sql.text(key)])?
+    if changed == 0i64 {
+        let _ = sql.exec(
+            SET_FINISHED_INSERT_SQL,
+            [sql.text(key), sql.text(title), sql.text(data), sql.bool(finished)],
+        )?
+    }
+}
+
+// Mark a movie or episode watched/unwatched without touching favorite state,
+// progress, metadata or library ordering. Existing rows update finished only;
+// missing rows are inserted with the supplied title/data.
+pub fn library_set_finished(
+    path: str,
+    key: str,
+    title: str,
+    data: str,
+    finished: bool,
+) -> bool needs { sql.Db } {
+    !key.is_empty() && (try set_finished_impl(path, key, title, data, finished)) is .Ok(_)
+}
+
+// ---- Local backup export / import ----
+
+priv fn parse_u64_text(raw: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(raw.trim())?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn decode_value(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_value_bytes(std.bytes.of_str(text), 64)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn obj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn value_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn value_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => parse_u64_text(value.text),
+        _ => .None,
+    }
+}
+
+priv fn value_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        .Number { value } => match parse_u64_text(value.text) {
+            .Some(n) => .Some(n != 0u64),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_object(v: std.json.Value) -> bool {
+    match v { .Object { .. } => true, _ => false }
+}
+
+priv fn is_list(v: std.json.Value) -> bool {
+    match v { .List { .. } => true, _ => false }
+}
+
+priv fn value_list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out = Vec.new<std.json.Value>()
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn optional_text(v: std.json.Value, key: str, fallback: str) -> Option<str> {
+    match obj_field(v, key) {
+        .Some(x) => value_text(x),
+        .None => .Some(fallback.clone()),
+    }
+}
+
+priv fn optional_u64(v: std.json.Value, key: str, fallback: u64) -> Option<u64> {
+    match obj_field(v, key) {
+        .Some(x) => value_u64(x),
+        .None => .Some(fallback),
+    }
+}
+
+priv fn optional_bool(v: std.json.Value, key: str, fallback: bool) -> Option<bool> {
+    match obj_field(v, key) {
+        .Some(x) => value_bool(x),
+        .None => .Some(fallback),
+    }
+}
+
+pub fn backup_default_path(home: str) -> str {
+    let h = home.trim()
+    if h.len() == 0 { return "" }
+    std.path.join(h, "Desktop/${BACKUP_FILENAME}")
+}
+
+priv fn validate_preferences(v: std.json.Value) -> Option<Preferences> {
+    if !is_object(v) { return .None }
+    let encoded = std.json.encode(v)
+    try { .Some(std.json.decode<Preferences>(encoded)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn validate_manifest_text(manifest: str) -> bool {
+    let v = match decode_value(manifest) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if !is_object(v) { return false }
+    let id = match obj_field(v.clone(), "id") {
+        .Some(x) => value_text(x) ?? "",
+        .None => "",
+    }
+    let name = match obj_field(v, "name") {
+        .Some(x) => value_text(x) ?? "",
+        .None => "",
+    }
+    id.trim().len() > 0 && name.trim().len() > 0
+}
+
+priv fn validate_addons_value(v: std.json.Value) -> Option<Vec<BackupAddon>> {
+    let items = match value_list(v) {
+        .Some(xs) => xs,
+        .None => return .None,
+    }
+    let out = Vec.new<BackupAddon>()
+    for item in items {
+        if !is_object(item) { return .None }
+        let url = match obj_field(item, "url") {
+            .Some(x) => match value_text(x) { .Some(s) => s.trim().clone(), .None => return .None },
+            .None => return .None,
+        }
+        if url.len() == 0 { return .None }
+        let manifest = match obj_field(item, "manifest") {
+            .Some(x) => match value_text(x) { .Some(s) => s, .None => return .None },
+            .None => return .None,
+        }
+        if !validate_manifest_text(manifest) { return .None }
+        let enabled = match optional_bool(item, "enabled", true) {
+            .Some(b) => b,
+            .None => return .None,
+        }
+        let configurable = match optional_bool(item, "configurable", false) {
+            .Some(b) => b,
+            .None => return .None,
+        }
+        out.push(BackupAddon { url, manifest, enabled, configurable })
+    }
+    .Some(out)
+}
+
+priv fn parse_backup_rows(items: Vec<std.json.Value>) -> Option<Vec<BackupRow>> {
+    let rows = Vec.new<BackupRow>()
+    let seen = Vec.new<str>()
+    for item in items {
+        if !is_object(item) { return .None }
+        let key = match optional_text(item, "key", "") {
+            .Some(s) => s.trim().clone(),
+            .None => return .None,
+        }
+        if key.len() == 0 { return .None }
+        if seen.contains(key.clone()) { return .None }
+        seen.push(key.clone())
+        let title = match optional_text(item, "title", "") { .Some(s) => s, .None => return .None }
+        let data = match optional_text(item, "data", "{}") { .Some(s) => s, .None => return .None }
+        let position = match optional_u64(item, "position", 0) { .Some(n) => n, .None => return .None }
+        let duration = match optional_u64(item, "duration", 0) { .Some(n) => n, .None => return .None }
+        let favorite = match optional_bool(item, "favorite", false) { .Some(b) => b, .None => return .None }
+        let finished = match optional_bool(item, "finished", false) { .Some(b) => b, .None => return .None }
+        let played_order = match optional_u64(item, "played_order", 0) { .Some(n) => n, .None => return .None }
+        rows.push(BackupRow {
+            key, title, data, position, duration, favorite, finished, played_order,
+        })
+    }
+    .Some(rows)
+}
+
+pub fn backup_parse(text: str) -> Result<BackupBundle, BackupError> {
+    let root = match decode_value(text) {
+        .Some(v) => v,
+        .None => return .Err(BackupError.InvalidJson),
+    }
+    if !is_object(root) { return .Err(BackupError.InvalidSchema) }
+    let version = match obj_field(root.clone(), "version") {
+        .Some(v) => match value_u64(v) {
+            .Some(n) => n,
+            .None => return .Err(BackupError.InvalidSchema),
+        },
+        .None => return .Err(BackupError.InvalidSchema),
+    }
+    if version != BACKUP_VERSION { return .Err(BackupError.UnsupportedVersion) }
+
+    let settings = match obj_field(root.clone(), "settings") {
+        .Some(v) => v,
+        .None => return .Err(BackupError.InvalidSchema),
+    };
+    if validate_preferences(settings.clone()) is .None { return .Err(BackupError.InvalidSchema) }
+
+    let addons = match obj_field(root.clone(), "addons") {
+        .Some(v) => v,
+        .None => return .Err(BackupError.InvalidSchema),
+    };
+    if validate_addons_value(addons.clone()) is .None { return .Err(BackupError.InvalidSchema) }
+
+    let library_val = match obj_field(root, "library") {
+        .Some(v) => v,
+        .None => return .Err(BackupError.InvalidSchema),
+    };
+    let items = match value_list(library_val) {
+        .Some(xs) => xs,
+        .None => return .Err(BackupError.InvalidSchema),
+    };
+    let library = match parse_backup_rows(items) {
+        .Some(rows) => rows,
+        .None => return .Err(BackupError.InvalidSchema),
+    };
+    .Ok(BackupBundle { version, settings, addons, library })
+}
+
+pub fn backup_export_text(settings_raw: str, addons_raw: str, rows: Vec<BackupRow>) -> str {
+    let settings = match decode_value(settings_raw.trim()) {
+        .Some(v) => if is_object(v.clone()) { v } else { decode_value("{}") ?? std.json.Value.Null },
+        .None => decode_value("{}") ?? std.json.Value.Null,
+    }
+    let addons = match decode_value(addons_raw.trim()) {
+        .Some(v) => if is_list(v.clone()) { v } else { decode_value("[]") ?? std.json.Value.Null },
+        .None => decode_value("[]") ?? std.json.Value.Null,
+    }
+    let bundle = BackupBundle { version: BACKUP_VERSION, settings, addons, library: rows.clone() }
+    std.json.encode(bundle)
+}
+
+pub fn backup_read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// Atomic write: temp file in the same directory, then rename over the target.
+pub fn backup_write_file(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let target = path.trim()
+    if target.len() == 0 { return false }
+    let tmp = "${target}.tmp"
+    let wrote = try {
+        std.sys.Fs.write(tmp.clone(), std.bytes.of_str(content))?;
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        remove_quiet(tmp)
+        return false
+    }
+    let moved = try {
+        std.sys.Fs.rename(tmp.clone(), target.clone())?;
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !moved {
+        remove_quiet(tmp)
+        return false
+    }
+    true
+}
+
+priv fn all_backup_rows_impl(path: str) -> Vec<BackupRow> needs { sql.Db } fails { sql.Error } {
+    let _ = path
+    let rows = sql.query_as<DbBackupRow>(
+        "SELECT key, title, data, position, duration, finished, favorite, played_order FROM items ORDER BY played_order ASC, rowid ASC",
+        [],
+    )?
+    let out = Vec.new<BackupRow>()
+    for row in rows {
+        out.push(BackupRow {
+            key: row.key.clone(),
+            title: row.title.clone(),
+            data: row.data.clone(),
+            position: row.position,
+            duration: row.duration,
+            favorite: row.favorite,
+            finished: row.finished,
+            played_order: row.played_order,
+        })
+    }
+    out
+}
+
+pub fn library_export_rows(path: str) -> Vec<BackupRow> needs { sql.Db } {
+    all_backup_rows_impl(path) ?? []
+}
+
+priv fn query_with_params(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for i in 0..parts.len() {
+        b.lit(parts[i])
+        if i < params.len() {
+            b.push_val(params[i].clone())
+        }
+    }
+    b.finish()
+}
+
+priv fn import_rows_tx(rows: Vec<BackupRow>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for row in rows {
+            let update_params: [sql.Val] = [
+                sql.text(row.title),
+                sql.text(row.data),
+                sql.int(row.position.to_i64()),
+                sql.int(row.duration.to_i64()),
+                sql.bool(row.finished),
+                sql.bool(row.favorite),
+                sql.int(row.played_order.to_i64()),
+                sql.text(row.key),
+            ]
+            let changed = tx.exec(query_with_params(BACKUP_UPDATE_SQL, update_params))?
+            if changed == 0i64 {
+                let insert_params: [sql.Val] = [
+                    sql.text(row.key),
+                    sql.text(row.title),
+                    sql.text(row.data),
+                    sql.int(row.position.to_i64()),
+                    sql.int(row.duration.to_i64()),
+                    sql.bool(row.finished),
+                    sql.bool(row.favorite),
+                    sql.int(row.played_order.to_i64()),
+                ]
+                let _ = tx.exec(query_with_params(BACKUP_INSERT_SQL, insert_params))?
+            }
+        }
+    })?
+}
+
+pub fn library_import_rows(path: str, rows: Vec<BackupRow>) -> bool needs { sql.Db } {
+    let _ = path
+    let seen = Vec.new<str>()
+    for row in rows {
+        if row.key.trim().len() == 0 { return false }
+        if seen.contains(row.key.clone()) { return false }
+        seen.push(row.key.clone())
+    }
+    try { import_rows_tx(rows)?; true } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation |
+        sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } |
+        sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction |
+        sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => false,
+    }
+}
+
+pub fn backup_export_apply(
+    backup_path: str,
+    settings_path: str,
+    addons_path: str,
+    db_path: str,
+) -> bool needs { std.sys.Fs, sql.Db } {
+    let settings_raw = backup_read_file(settings_path) ?? "{}"
+    let addons_raw = backup_read_file(addons_path) ?? "[]"
+    let rows = library_export_rows(db_path)
+    let text = backup_export_text(settings_raw, addons_raw, rows)
+    backup_write_file(backup_path, text)
+}
+
+pub fn backup_import_apply(
+    backup_path: str,
+    db_path: str,
+    settings_path: str,
+    addons_path: str,
+) -> Result<BackupApplied, BackupError> needs { std.sys.Fs, sql.Db } {
+    let text = match backup_read_file(backup_path) {
+        .Some(t) => t,
+        .None => return .Err(BackupError.Io),
+    }
+    let bundle = match backup_parse(text) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let prefs = match validate_preferences(bundle.settings.clone()) {
+        .Some(p) => p,
+        .None => return .Err(BackupError.InvalidSchema),
+    }
+    let addons = match validate_addons_value(bundle.addons.clone()) {
+        .Some(a) => a,
+        .None => return .Err(BackupError.InvalidSchema),
+    }
+    let settings_json = std.json.encode(prefs)
+    let addons_json = std.json.encode(addons)
+    let addons_count = addons.len()
+    let row_count = bundle.library.len()
+    if !library_import_rows(db_path, bundle.library) {
+        return .Err(BackupError.Database)
+    }
+    if !backup_write_file(settings_path, settings_json) {
+        return .Err(BackupError.Io)
+    }
+    if !backup_write_file(addons_path, addons_json) {
+        return .Err(BackupError.Io)
+    }
+    .Ok(BackupApplied { rows: row_count, addons_count, prefs })
+}
+
+pub fn backup_error_message(e: BackupError) -> str {
+    match e {
+        .Io => "Could not read or write the backup file.",
+        .InvalidJson => "The backup file is not valid JSON.",
+        .UnsupportedVersion => "This backup version is not supported.",
+        .InvalidSchema => "The backup file is missing required data or is malformed.",
+        .Database => "Could not apply the library backup.",
+    }
 }

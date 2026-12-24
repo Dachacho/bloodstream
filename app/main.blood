@@ -29,7 +29,16 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
         if !child_running(rt.fetch) {
             s.loading = false
             changed = true
-            if s.page.route == "home" {
+            let action = rt.fetch_action.clone()
+            if action == "catalogs" {
+                let parsed = try std.json.decode<Vec<CatalogInfo>>(rt.response)
+                rt.response = ""
+                match move parsed {
+                    .Ok(infos) => { s.catalog_infos = move infos; s.catalogs_loaded = true }
+                    .Err(_) => { s.catalog_infos.clear(); s.catalogs_loaded = true }
+                }
+                reload(mut s, mut rt, mut sh)
+            } else if s.page.route == "home" {
                 // Real Home data comes from the add-on engine `home` action and
                 // the local Continue Watching records. If the helper does not
                 // implement `home` yet (or returns nothing), degrade to the
@@ -49,7 +58,12 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
                 rt.response = ""
                 match move parsed {
                     .Ok(items) => {
-                        s.page.items = move items
+                        if s.page.route == "search" {
+                            s.page.search_all = items.clone()
+                            s.page.items = filter_search_items(items, s.page.search_type.clone())
+                        } else {
+                            s.page.items = move items
+                        }
                         if s.page.route == "streams" {
                             let before = s.page.items.len()
                             let raw = std.mem.replace(mut s.page.items, [])
