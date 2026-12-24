@@ -102,6 +102,58 @@ pub fn start_child(exe: str, args: Vec<str>) -> Child needs { std.sys.Process } 
     return Child { io: std.Option.Some(io), pid: pid, running: true }
 }
 
+pub const MAX_STDIN_PAYLOAD: u64 = 65536u64
+
+/// Like `start_child`, but connects stdin to a pipe, writes `stdin_payload`,
+/// then closes the write end so the child sees EOF. Payloads are capped at
+/// 64 KiB to match the player's `--stdin-config` bound; empty payloads still
+/// receive an immediate EOF. Never passes the payload through argv.
+pub fn start_child_with_stdin(exe: str, args: Vec<str>, stdin_payload: str) -> Child needs { std.sys.Process } {
+    if stdin_payload.len() > MAX_STDIN_PAYLOAD {
+        return Child { failed: true, eof: true, done: true }
+    }
+    let cmd = std.sys.command(exe)
+    for arg in args {
+        if arg.contains("\0") { return Child { failed: true, eof: true, done: true } }
+        std.sys.arg(mut cmd, arg)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let spawned = try_spawn_io(cmd, options)
+    let .Some(io) = spawned else {
+        return Child { failed: true, eof: true, done: true }
+    }
+    let pid = std.sys.IoChild.pid(io)
+    let write_failed = false
+    if !stdin_payload.is_empty() {
+        try {
+            std.sys.IoChild.write_all(mut io, stdin_payload)?
+        } catch {
+            std.sys.IoError { .. } => { write_failed = true }
+        }
+    }
+    std.sys.IoChild.close_stdin(mut io)
+    if write_failed {
+        std.sys.IoChild.abort(move io)
+        return Child {
+            pid: pid,
+            failed: true,
+            stopped: true,
+            running: false,
+            exited: true,
+            eof: true,
+            done: true,
+        }
+    }
+    return Child { io: std.Option.Some(io), pid: pid, running: true }
+}
+
 /// Nonblocking read of stdout. Returns newly completed `\n`-terminated lines,
 /// retaining partial line/UTF-8 bytes for the next call. At EOF, flushes a
 /// trailing line without a newline (JSON helpers), dropping only an incomplete

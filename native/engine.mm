@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 mpv_handle *mpv;
@@ -86,6 +87,34 @@ int bs_file_option(const char *k, size_t kn, const char *v, size_t vn) {
     file.format = MPV_FORMAT_STRING;
     file.u.string = path.data();
     mpv_node_list list{1, &file, nullptr};
+    mpv_node array{};
+    array.format = MPV_FORMAT_NODE_ARRAY;
+    array.u.list = &list;
+    return result(mpv_set_option(mpv, std::string(k,kn).c_str(), MPV_FORMAT_NODE, &array));
+}
+// List options are passed as a NUL-separated UTF-8 blob so values containing
+// commas or colons (for example "Name: Value" headers) never pass through
+// mpv_set_option_string's comma parser. Each entry becomes an MPV_FORMAT_STRING
+// element of an MPV_FORMAT_NODE_ARRAY.
+int bs_list_option(const char *k, size_t kn, const char *v, size_t vn) {
+    std::vector<std::string> items;
+    size_t start = 0;
+    for (size_t i = 0; i <= vn; ++i) {
+        if (i == vn || v[i] == '\0') {
+            if (i > start) items.emplace_back(v + start, i - start);
+            start = i + 1;
+        }
+    }
+    if (items.empty()) return 0;
+    std::vector<mpv_node> nodes(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        nodes[i].format = MPV_FORMAT_STRING;
+        nodes[i].u.string = items[i].data();
+    }
+    mpv_node_list list{};
+    list.num = static_cast<int64_t>(nodes.size());
+    list.values = nodes.data();
+    list.keys = nullptr;
     mpv_node array{};
     array.format = MPV_FORMAT_NODE_ARRAY;
     array.u.list = &list;

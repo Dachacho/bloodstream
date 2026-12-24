@@ -5,7 +5,14 @@ pub struct UsageError {
     pub message: str = ""
 }
 
+@derive(std.Json, std.Eq)
+pub struct Header {
+    pub name: str = ""
+    pub value: str = ""
+}
+
 /// Parsed player options. `index = -1` asks the engine to pick the main video.
+@derive(std.Json)
 pub struct Options {
     pub source: str = ""
     pub cache: str = ""
@@ -18,6 +25,28 @@ pub struct Options {
     pub max_dl_kbps: u64 = 0
     pub max_ul_kbps: u64 = 0
     pub net_interface: str = ""
+    pub headers: Vec<Header> = []
+    pub not_web_ready: bool = false
+    pub stdin_config: bool = false
+}
+
+/// Upper bound for the single JSON config read with `--stdin-config`.
+pub const MAX_STDIN_CONFIG: u64 = 65536u64
+
+/// Rejects header names/values that could split an HTTP header or C string.
+/// Mirrors the add-on proxyHeaders sanitizer; names must be non-empty tokens.
+pub fn sanitize_header(name: str, value: str) -> Option<Header> {
+    let clean_name = name.trim()
+    if clean_name.is_empty() { return .None }
+    for i in 0..clean_name.len() {
+        let b = std.text.byte(clean_name, i)
+        if b <= 32u8 || b == 127u8 || b == 58u8 { return .None }
+    }
+    for i in 0..value.len() {
+        let b = std.text.byte(value, i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    .Some(Header { name: clean_name.clone(), value: value.clone() })
 }
 
 priv fn value_after(args: [str], i: u64, name: str) -> str fails { UsageError } {
@@ -157,6 +186,15 @@ pub fn validate_subtitle(value: str) fails { UsageError } {
 
 /// Parses and validates the full argument list, including the `-- SOURCE` tail.
 pub fn parse(args: [str]) -> Options fails { UsageError } {
+    let wants_stdin = false
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--stdin-config" { wants_stdin = true }
+    }
+    if wants_stdin {
+        if args.len() == 1u64 { return Options { stdin_config: true } }
+        fail UsageError { message: "--stdin-config cannot be combined with other arguments" }
+    }
     let opts = Options {}
     let i: u64 = 0
     let saw_separator = false
@@ -245,4 +283,75 @@ pub fn parse(args: [str]) -> Options fails { UsageError } {
     validate_source(source)?
     opts.source = source
     opts
+}
+
+/// Parses one JSON config object read from stdin, validating source, subtitle,
+/// index, start time, cache path and headers with the CLI's rules. Header
+/// values are never included in error messages.
+pub fn parse_stdin_config(text: str) -> Options fails { UsageError } {
+    let opts: Options = try { std.json.decode<Options>(text)? } catch {
+        std.json.Bad { .. } => fail UsageError { message: "invalid stdin config JSON" },
+    }
+    validate_stdin_config(move opts)?
+}
+
+priv fn validate_stdin_config(move opts: Options) -> Options fails { UsageError } {
+    let Options {
+        source,
+        cache,
+        index,
+        start,
+        start_set,
+        title,
+        subtitle,
+        headless,
+        max_dl_kbps,
+        max_ul_kbps,
+        net_interface,
+        headers,
+        not_web_ready,
+        stdin_config: _ignored,
+    } = move opts
+    validate_source(source)?
+    validate_interface(net_interface)?
+    if !std.f64.is_finite(start) || start < 0.0 {
+        fail UsageError { message: "start time must be a finite non-negative number" }
+    }
+    if index < -1 {
+        fail UsageError { message: "index must not be negative" }
+    }
+    if !cache.is_empty() {
+        if cache.trim().is_empty() {
+            fail UsageError { message: "cache option requires a non-empty value" }
+        }
+        if cache == "/" {
+            fail UsageError { message: "cache directory must not be the filesystem root" }
+        }
+    }
+    if !subtitle.is_empty() {
+        validate_subtitle(subtitle)?
+    }
+    let clean_headers = Vec.new<Header>()
+    for header in headers {
+        match sanitize_header(header.name, header.value) {
+            .Some(clean) => clean_headers.push(clean),
+            .None => fail UsageError { message: "invalid header name or value" },
+        }
+    }
+    Options {
+        source: source,
+        cache: cache,
+        index: index,
+        start: start,
+        start_set: start_set,
+        title: title,
+        subtitle: subtitle,
+        headless: headless,
+        max_dl_kbps: max_dl_kbps,
+        max_ul_kbps: max_ul_kbps,
+        net_interface: net_interface,
+        headers: clean_headers,
+        not_web_ready: not_web_ready,
+        stdin_config: false,
+    }
 }

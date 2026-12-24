@@ -47,6 +47,11 @@ priv fn open_browser(url: str) -> bool needs { std.sys.Process } {
     }
 }
 
+priv fn launch_stdin(mut target: Child, exe: str, args: Vec<str>, payload: str) needs { std.sys.Process } {
+    let old = std.mem.replace(mut target, start_child_with_stdin(exe, args, payload))
+    close_child(move old)
+}
+
 priv fn saved_card(item: Item, saved: Option<Record>) -> Card {
     let card = Card { caption: short(item.year, 14) }
     if saved is .Some(rec) {
@@ -200,8 +205,9 @@ priv fn start(mut s: State, mut rt: Runtime, item: Item, move queue: Vec<Item>) 
         if !rec.finished { pos = rec.position }
     }
     rt.session = Session { media: item.clone(), position: pos, queue: move queue }
-    launch(mut rt.player, "${rt.bin}/bloodstream-player", player_args(item, pos, rt.cache, s.page.subtitle, rt.headless,
-        s.prefs.max_dl_kbps, s.prefs.max_ul_kbps, s.prefs.net_interface))
+    let config = player_stdin_config(item, pos, rt.cache, s.page.subtitle, rt.headless,
+        s.prefs.max_dl_kbps, s.prefs.max_ul_kbps, s.prefs.net_interface)
+    launch_stdin(mut rt.player, "${rt.bin}/bloodstream-player", player_launch_args(), config)
     s.playing = true
     s.play_percent = 0.0
     s.status = "Opening ${item.title}…"
