@@ -1,9 +1,14 @@
 namespace posters
 
 pub const MAX_URLS: u64 = 36
+pub const MAX_BACKDROPS: u64 = 5
 pub const WIDTH: u32 = 320
 pub const HEIGHT: u32 = 480
 pub const RGBA_BYTES: u64 = 614_400
+pub const BACKDROP_WIDTH: u32 = 1344
+pub const BACKDROP_HEIGHT: u32 = 480
+pub const BACKDROP_RGBA_BYTES: u64 = 2_580_480
+pub const MAX_BACKDROP_CACHE_BYTES: u64 = 32 * 1024 * 1024
 pub const MAX_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024
 pub const MAX_SOURCE_PIXELS: u64 = 16_000_000
 pub const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024
@@ -18,6 +23,14 @@ pub struct Job {
 pub struct Success {
     index: u64,
     filename: str,
+}
+
+@derive(Copy)
+pub struct CropRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
 }
 
 priv struct CacheFile {
@@ -135,7 +148,7 @@ pub fn is_cache_filename(name: str) -> bool {
     std.enc.is_lower_hex(name[0..64])
 }
 
-priv fn prune_cache_inner(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn prune_cache_inner(dir: str, max_bytes: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(dir)?
     let files: Vec<CacheFile> = Vec.with_capacity(entries.len())
     let total = 0
@@ -147,7 +160,7 @@ priv fn prune_cache_inner(dir: str) -> () needs { std.sys.Fs } fails { std.sys.I
             total += stat.len
         }
     }
-    if total <= MAX_CACHE_BYTES { return }
+    if total <= max_bytes { return }
     files.sort_by { a, b =>
         if a.modified < b.modified {
             .Less
@@ -159,7 +172,7 @@ priv fn prune_cache_inner(dir: str) -> () needs { std.sys.Fs } fails { std.sys.I
     }
     let remaining = total
     for file in files {
-        if remaining <= MAX_CACHE_BYTES { break }
+        if remaining <= max_bytes { break }
         let path = std.path.join(dir, file.name)
         let removed: Result<(), std.sys.IoError> = try {
             std.sys.Fs.remove(path)?
@@ -171,10 +184,20 @@ priv fn prune_cache_inner(dir: str) -> () needs { std.sys.Fs } fails { std.sys.I
     }
 }
 
-/// Evicts the oldest cache leaves until their total size is at most `MAX_CACHE_BYTES`.
+/// Evicts the oldest poster cache leaves until their total size is at most `MAX_CACHE_BYTES`.
 pub fn prune_cache(dir: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
     try {
-        prune_cache_inner(dir)?
+        prune_cache_inner(dir, MAX_CACHE_BYTES)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+}
+
+/// Evicts the oldest backdrop cache leaves until their total size is at most `MAX_BACKDROP_CACHE_BYTES`.
+pub fn prune_backdrop_cache(dir: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        prune_cache_inner(dir, MAX_BACKDROP_CACHE_BYTES)?
         .Ok(())
     } catch {
         err => .Err(err),
@@ -214,6 +237,230 @@ priv fn fetch_poster_bytes(job: Job) -> Option<Vec<u8>> needs { std.sys.Process 
         },
         .Err(_) => .None,
     }
+}
+
+/// The backdrop fingerprint: domain-separated BLAKE3 of the URL, so poster and backdrop
+/// cache leaves never collide even when both share one directory.
+pub fn backdrop_fingerprint(url: str) -> str {
+    std.enc.hex_32(std.hash.blake3("bloodstream-backdrop:${url}"))
+}
+
+/// The backdrop cache leaf for `url`; always 64 lowercase hex digits plus `.rgba`.
+pub fn backdrop_cache_filename(url: str) -> str {
+    "${backdrop_fingerprint(url)}.rgba"
+}
+
+/// The backdrop cache path for `url` under `cache_dir`.
+pub fn backdrop_cache_path(cache_dir: str, url: str) -> str {
+    std.path.join(cache_dir, backdrop_cache_filename(url))
+}
+
+/// The source rectangle cropped to the 2.8:1 hero aspect. Landscape stills keep a slightly
+/// upper center; vertical posters focus on the upper third.
+pub fn backdrop_crop_rect(w: u32, h: u32) -> CropRect {
+    if w == 0 || h == 0 { return CropRect { x: 0, y: 0, w: 0, h: 0 } }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu * 5 >= hu * 14 {
+        let raw = std.num.max<u64>(1, (hu * 14) / 5)
+        let cw = std.num.min(raw, wu)
+        let x = (wu - cw) / 2
+        CropRect { x: x.to_u32(), y: 0, w: cw.to_u32(), h }
+    } else {
+        let raw = std.num.max<u64>(1, (wu * 5) / 14)
+        let ch = std.num.min(raw, hu)
+        let focus = if h > w { 1.0 / 3.0 } else { 0.42 }
+        let center = focus * h.to_f64()
+        let top_f = center - ch.to_f64() * 0.5
+        let top = if top_f <= 0.0 { 0u64 } else { (top_f + 0.5).to_u64() }
+        let y = std.num.min(top, hu - ch)
+        CropRect { x: 0, y: y.to_u32(), w, h: ch.to_u32() }
+    }
+}
+
+priv fn crop_image(source: view image.Image, rect: CropRect) -> image.Image {
+    let cw = rect.w.to_u64()
+    let ch = rect.h.to_u64()
+    let stride = source.w.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(cw * ch * 4)
+    let raw = source.pixels.view_of()
+    for row in 0..ch {
+        let start = (rect.y.to_u64() + row) * stride + rect.x.to_u64() * 4
+        pixels.push_bytes(raw[start..start + cw * 4])
+    }
+    image.Image { w: rect.w, h: rect.h, pixels }
+}
+
+/// Smoothstep easing on a clamped 0..1 ramp.
+pub fn smoothstep01(t: f64) -> f64 {
+    let u = if t <= 0.0 { 0.0 } else if t >= 1.0 { 1.0 } else { t }
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Horizontal scrim opacity: near-opaque charcoal at x=0, 75% at x=0.3, 6% at x=0.75,
+/// easing to fully clear at x=1 so the right side stays vivid.
+pub fn scrim_alpha_x(x: f64) -> f64 {
+    if x <= 0.0 { return 0.94 }
+    if x < 0.3 { return 0.94 + (0.75 - 0.94) * smoothstep01(x / 0.3) }
+    if x < 0.75 { return 0.75 + (0.06 - 0.75) * smoothstep01((x - 0.3) / 0.45) }
+    if x < 1.0 { return 0.06 - 0.06 * smoothstep01((x - 0.75) / 0.25) }
+    0.0
+}
+
+/// Extra bottom shade for controls, subtle and eased in from the lower band.
+pub fn scrim_alpha_y(y: f64) -> f64 {
+    let start = 0.70
+    if y <= start { return 0.0 }
+    let t = (y - start) / (1.0 - start)
+    0.24 * smoothstep01(t)
+}
+
+/// Combined overlay opacity at normalized position `(x, y)`.
+pub fn scrim_alpha(x: f64, y: f64) -> f64 {
+    let ax = scrim_alpha_x(x)
+    let ay = scrim_alpha_y(y)
+    1.0 - (1.0 - ax) * (1.0 - ay)
+}
+
+priv fn scrim_blend(channel: u8, overlay: f64, alpha: f64) -> u8 {
+    let value = channel.to_f64() * (1.0 - alpha) + overlay * alpha
+    let rounded = std.num.min<f64>(value + 0.5, 255.0)
+    rounded.to_u8()
+}
+
+/// Blends the charcoal scrim and bottom shade into straight RGBA8 backdrop pixels in place.
+pub fn apply_backdrop_scrim(mut pixels: [u8]) -> () {
+    if pixels.len() != BACKDROP_RGBA_BYTES { return }
+    let w = BACKDROP_WIDTH.to_u64()
+    let h = BACKDROP_HEIGHT.to_u64()
+    let xs: Vec<f64> = Vec.with_capacity(w)
+    let ys: Vec<f64> = Vec.with_capacity(h)
+    let wd = (w - 1).to_f64()
+    for x in 0..w {
+        xs.push(scrim_alpha(x.to_f64() / wd, 0.0))
+    }
+    let hd = (h - 1).to_f64()
+    for y in 0..h {
+        ys.push(scrim_alpha(1.0, y.to_f64() / hd))
+    }
+    for y in 0..h {
+        let ay = ys[y]
+        let row = y * w * 4
+        for x in 0..w {
+            let ax = xs[x]
+            let a = 1.0 - (1.0 - ax) * (1.0 - ay)
+            let i = row + x * 4
+            pixels[i] = scrim_blend(pixels[i], 11.0, a)
+            pixels[i + 1] = scrim_blend(pixels[i + 1], 12.0, a)
+            pixels[i + 2] = scrim_blend(pixels[i + 2], 15.0, a)
+        }
+    }
+}
+
+/// Decodes `bytes` within caps, crops to 2.8:1, resamples to 1344x480 RGBA8, and applies the scrim.
+pub fn process_backdrop(bytes: [u8]) -> Result<Vec<u8>, image.Error> {
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS, max_chunks: 4096 }
+    let decoded: Result<image.Image, image.Error> = try {
+        .Ok(image.decode(bytes, caps)?)
+    } catch {
+        err => .Err(err),
+    }
+    let source = match decoded {
+        .Ok(value) => value,
+        .Err(err) => return .Err(err),
+    }
+    let rect = backdrop_crop_rect(source.w, source.h)
+    if rect.w == 0 || rect.h == 0 { return .Err(.Malformed) }
+    let cropped = crop_image(source, rect)
+    let resampled: Result<image.Image, image.Error> = try {
+        .Ok(image.resample(cropped, BACKDROP_WIDTH, BACKDROP_HEIGHT, .Lanczos)?)
+    } catch {
+        err => .Err(err),
+    }
+    let frame = match resampled {
+        .Ok(value) => value,
+        .Err(err) => return .Err(err),
+    }
+    if frame.w != BACKDROP_WIDTH || frame.h != BACKDROP_HEIGHT || frame.pixels.len() != BACKDROP_RGBA_BYTES {
+        return .Err(.Malformed)
+    }
+    let pixels = frame.pixels
+    apply_backdrop_scrim(mut pixels)
+    .Ok(pixels)
+}
+
+/// Whether the file at `path` is a complete 1344x480 RGBA8 backdrop cache entry.
+pub fn backdrop_cache_valid(path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let bytes = std.sys.Fs.read_regular_bounded(path, BACKDROP_RGBA_BYTES) ?? std.bytes.Bytes.new()
+    bytes.len() == BACKDROP_RGBA_BYTES
+}
+
+/// Writes one finished backdrop atomically to the cache and returns its leaf on success.
+pub fn store_backdrop(cache_dir: str, url: str, pixels: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    if pixels.len() != BACKDROP_RGBA_BYTES { return .None }
+    let filename = backdrop_cache_filename(url)
+    let path = std.path.join(cache_dir, filename)
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_atomic(path, pixels)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match wrote {
+        .Ok(_) => {
+            let _ = prune_backdrop_cache(cache_dir)
+            .Some(filename)
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Fetches, processes and stores one backdrop URL, returning its cache leaf when complete.
+pub fn run_backdrop_job(cache_dir: str, url: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    match fetch_poster_bytes(Job { index: 0, url: url.clone() }) {
+        .Some(bytes) => {
+            match process_backdrop(bytes) {
+                .Ok(pixels) => store_backdrop(cache_dir, url, pixels),
+                .Err(_) => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Fetches, processes, caches and reports wide hero backdrops for `--backdrops CACHE_DIR URL...`.
+pub fn run_backdrops_cli(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if args.len() < 1 { return }
+    let cache_dir = args[0]
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let available = args.len() - 1
+    let count = std.num.min<u64>(available, MAX_BACKDROPS)
+    let jobs: Vec<Job> = Vec.with_capacity(count)
+
+    for i in 0..count {
+        let url = args[i + 1]
+        if !is_https_url(url) { continue }
+        let path = backdrop_cache_path(cache_dir, url)
+        if backdrop_cache_valid(path) {
+            std.sys.Stdio.write_out("$i ${backdrop_cache_filename(url)}\n")?
+            continue
+        }
+        jobs.push(Job { index: i, url: url.clone() })
+    }
+
+    std.tasks.for_n_unordered(jobs.len(), MAX_BACKDROPS, { k =>
+        let job = jobs[k]
+        match run_backdrop_job(cache_dir, job.url.clone()) {
+            .Some(filename) => {
+                let line = "${job.index} $filename\n"
+                let _ = std.sys.Stdio.write_out(line) ?? ()
+            },
+            .None => {},
+        }
+    })
+
+    let _ = prune_backdrop_cache(cache_dir)
 }
 
 /// Fetches, decodes, resamples, caches and reports posters for the direct CLI arguments.
@@ -269,12 +516,25 @@ pub fn run_cli(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process, std.sy
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() < 1 {
-        std.sys.Stdio.eprintln("usage: bloodstream-posters CACHE_DIR URL0 [URL1 ...]")
+        std.sys.Stdio.eprintln("usage: bloodstream-posters CACHE_DIR URL0 [URL1 ...] | --backdrops CACHE_DIR URL0 ...")
+        return 2
+    }
+    let backdrops = args[0] == "--backdrops"
+    if backdrops && args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: bloodstream-posters --backdrops CACHE_DIR URL0 [URL1 ...]")
         return 2
     }
     try {
         provide { std.tasks.PoolTasks } {
-            run_cli(args)?
+            if backdrops {
+                let rest: Vec<str> = Vec.with_capacity(args.len() - 1)
+                for i in 1..args.len() {
+                    rest.push(args[i].clone())
+                }
+                run_backdrops_cli(rest)?
+            } else {
+                run_cli(args)?
+            }
         }
         0
     } catch {

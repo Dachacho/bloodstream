@@ -16,8 +16,10 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
     let changed = !s.pending.is_empty()
     let pending: Vec<Msg> = std.mem.replace(mut s.pending, [])
     for event in move pending {
-        if event is .Theme | .Autoplay | .Quality {
+        if event is .Theme | .Autoplay | .Quality | .Motion {
+            let theme = event is .Theme
             act(mut s, mut rt, mut sh, move event)
+            if theme { let _ = sh.set_theme(if s.prefs.light { .Light } else { .Dark }) }
             let ok = try std.sys.Fs.write_atomic("${rt.root}/settings.json", std.json.encode(s.prefs))
             if ok is .Err(_) { s.error = "Could not save settings." }
         } else { act(mut s, mut rt, mut sh, move event) }
@@ -47,20 +49,8 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
             }
         }
     }
-    if child_running(rt.posters) {
-        let lines = read_child(mut rt.posters)
-        for line in lines.lines() {
-            let parts = line.split(" ")
-            if parts.len() != 2 || parts[1].contains("/") || !parts[1].ends_with(".rgba") { continue }
-            let index = std.num.parse_u64(parts[0]) ?? BATCH
-            if index >= s.cards.len() || s.cards[index].image.raw != 0 { continue }
-            let rgba = std.sys.Fs.read("${rt.cache}/Posters/${parts[1]}") ?? []
-            if rgba.len() == 614400 {
-                s.cards[index].image = sh.upload_image(rgba, 320, 480)
-                changed = true
-            }
-        }
-    }
+    if child_running(rt.backdrops) && receive_art(mut s, mut rt, mut sh, true) { changed = true }
+    if child_running(rt.posters) && receive_art(mut s, mut rt, mut sh, false) { changed = true }
     if s.playing {
         let chunk = read_child(mut rt.player)
         if !chunk.is_empty() {
@@ -68,6 +58,9 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
             let save = false
             for line in chunk.lines() { if progress(mut rt.session, line) { save = true } }
             let media = rt.session.media
+            if rt.session.duration > 0 {
+                s.play_percent = std.num.min(100.0, rt.session.position.to_f32() * 100.0 / rt.session.duration.to_f32())
+            }
             if save && !s.private_session {
                 if !library_save(rt.db, media.key, media.title, std.json.encode(media),
                     rt.session.position, rt.session.duration, rt.session.finished) {
@@ -94,42 +87,63 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
     changed
 }
 
-priv fn run(mut rt: Runtime, capture: str) -> u8 needs { Services, std.sys.Clock } {
+priv fn run(mut rt: Runtime, capture: str, route: str, select: Option<u64>) -> u8 needs { Services, std.sys.Clock } {
     let mode: ui.SurfaceMode = if capture.is_empty() {
         .Standard { min_w_pt: 840.0, min_h_pt: 560.0 }
     } else { .Headless { scale: .Scale1x } }
-    let sh = ui.Window.open(1170.0, 780.0, "Bloodstream", .Dark, mode)
-    if !sh.is_open() { return 2 }
-    defer sh.close()
-    let scene = ui.Scene.open<Msg>(768, 1170.0, 780.0)
     let s = State {}
     let json = std.sys.Fs.read_text("${rt.root}/settings.json") ?? "{}"
     s.prefs = std.json.decode<Preferences>(json) ?? Preferences {}
+    let sh = ui.Window.open(1200.0, 812.0, "Bloodstream", if s.prefs.light { .Light } else { .Dark }, mode)
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(1280, 1200.0, 812.0)
+    if sh.font(ui.FACE_USER, "AvenirNextCondensed-Heavy", 0) { s.display_face = ui.FACE_USER }
+    s.reduced = s.prefs.reduce_motion || !capture.is_empty()
+    scene.prefer(if s.reduced { .Instant } else { .Full })
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
-    navigate(mut s, mut rt, mut sh, "movie")
+    navigate(mut s, mut rt, mut sh, route)
     let start_time = std.sys.Clock.now()
     let result: u8 = 0
+    let was_moving = false
+    let picked = false
     loop {
-        if updates(mut s, mut rt, mut sh) { scene.invalidate() }
+        s.now_ms = (std.sys.Clock.now() - start_time) / 1000000
+        s.elapsed_ms = s.now_ms - s.page_ms
+        let changed = updates(mut s, mut rt, mut sh)
+        if !picked && select is .Some(k) && !s.loading && !s.page.items.is_empty()
+            && k < s.page.items.len() && !child_running(rt.posters) && !child_running(rt.backdrops) {
+            picked = true
+            act(mut s, mut rt, mut sh, .Select(k))
+        }
+        let reduced = s.prefs.reduce_motion || !capture.is_empty()
+        if s.reduced != reduced {
+            s.reduced = reduced
+            scene.prefer(if reduced { .Instant } else { .Full })
+        }
+        let moving = !s.reduced && (s.loading || s.playing || s.now_ms < s.animate_until)
+        if changed || moving || was_moving { scene.invalidate() }
+        was_moving = moving
         let kind = scene.step_host_with(s, mut sh, draw)
-        let active = scene.wants_frame()
+        let active = moving || scene.wants_frame()
         if capture.is_empty() {
             if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
                 let _ = sh.present(mut scene, kind, active)
             }
         } else {
             if !(kind is .Idle) { let _ = sh.present_offscreen(mut scene, kind, false) }
-            if (!s.loading && !child_running(rt.posters)) || std.sys.Clock.now() - start_time > 18000000000 {
+            if (!s.loading && !child_running(rt.posters) && !child_running(rt.backdrops)) || s.now_ms > 18000 {
                 if !sh.screenshot(capture) { result = 3 }
                 break
             }
         }
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
-        let wait: u64 = if s.loading || child_running(rt.posters) { 16 } else { 80 }
+        let wait: u64 = if active || s.loading || child_running(rt.posters) || child_running(rt.backdrops) { 16 } else { 80 }
         if !sh.poll_inputs_with(wait, mut into, mut scene, mut s, ui.OutlineText {}, draw, on) { break }
     }
     stop_child(mut rt.fetch)
     stop_child(mut rt.player)
+    clear_stage(mut s, mut rt, mut sh)
     clear_cards(mut s, mut rt, mut sh)
     result
 }
@@ -139,12 +153,18 @@ pub fn main() -> u8 {
         let _ = Permissions.mask(63)
         let args = std.os.args()
         if args.len() > 0 && args[0] == "--preview" { return preview() }
-        let capture = if args.len() == 2 && args[0] == "--capture" { args[1].clone() } else { "" }
+        let capture = if args.len() >= 2 && args[0] == "--capture" { args[1].clone() } else { "" }
+        let route = if !capture.is_empty() && args.len() >= 3 { args[2].clone() } else { "movie" }
+        let select: Option<u64> = if !capture.is_empty() && args.len() >= 4 {
+            try { std.Option.Some(std.num.parse_u64(args[3].trim())?) } catch {
+                std.Overflow { .. } | std.Malformed { .. } => .None,
+            }
+        } else { .None }
         let home = std.sys.Env.var("HOME") ?? ""
         if home.is_empty() { return 4 }
         let root = "$home/Library/Application Support/Bloodstream"
         let cache = "$home/Library/Caches/Bloodstream"
-        for dir in [root.clone(), "$cache/Posters", "$cache/Torrents"] {
+        for dir in [root.clone(), "$cache/Posters", "$cache/Torrents", "$cache/Backdrops"] {
             if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return 5 }
         }
         let db = "$root/library.sqlite"
@@ -155,6 +175,6 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--smoke" && home.ends_with("/build/smoke") {
             return smoke(mut rt, args[1])
         }
-        run(mut rt, capture)
+        run(mut rt, capture, route, select)
     }
 }

@@ -1,0 +1,372 @@
+namespace app
+
+@derive(Copy)
+priv struct GalTest {
+    pub n: u64 = 12
+    pub elapsed: u64 = 5000
+    pub reduced: bool = false
+    pub arrived: u64 = 0
+    pub remote: bool = false
+    pub history: bool = false
+    pub loading: bool = false
+    pub last: u64 = 999
+    pub kind: u64 = 0
+}
+
+priv fn gt_title(i: u64) -> str {
+    match i % 8 {
+        0 => "The Quiet Shore"
+        1 => "Neon Meridian"
+        2 => "Notes on a Winter"
+        3 => "Midnight Cartography"
+        4 => "Solar Tide"
+        5 => "The Extraordinary Journey of a Long Title"
+        6 => "Glasshouse"
+        _ => "After the Rain"
+    }
+}
+
+priv fn gt_state(g: GalTest) -> State {
+    let s = State {}
+    s.elapsed_ms = g.elapsed
+    s.reduced = g.reduced
+    s.page.route = if g.history { "history" } else { "movie" }
+    for i in 0..g.n {
+        let genres: Vec<str> = if i == 6u64 { [] } else if i == 7u64 { ["", "Mystery"] } else { ["Drama"] }
+        let poster: str = if g.remote { "https://art.test/$i.jpg" } else { "" }
+        s.page.items.push(Item { key: "k$i", title: gt_title(i), r#type: "movie", year: "2024", poster, genres })
+        let card = Card { caption: "2024", arrived_ms: g.arrived }
+        if i == 1u64 { card.caption = "Resume  10:00"; card.saved = true; card.percent = 25 }
+        if i == 2u64 { card.caption = "Watched" }
+        if i == 3u64 { card.percent = 50 }
+        s.cards.push(move card)
+    }
+    s
+}
+
+priv fn gt_draw(g: GalTest, mut v: ui.View<Msg>) {
+    let p = colors(false)
+    let s = gt_state(g)
+    v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(28.0, 22.0), gap: 0.0 }) { mut v =>
+        v.scroll("results", ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
+            let avail = v.width() - 56.0
+            if g.loading { gallery_loading(mut v, p, s, avail) } else { gallery(mut v, p, s, avail) }
+        }
+    }
+}
+
+priv fn gt_on(mut g: GalTest, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Select(i) => { g.kind = 1u64; g.last = i }
+        .Save(i) => { g.kind = 2u64; g.last = i }
+        .Remove(i) => { g.kind = 3u64; g.last = i }
+        _ => {}
+    }
+    move cmds
+}
+
+priv fn gt_frame(mut w: ui.Scene<Msg>, g: GalTest, at_ms: u64) -> ui.engine.FrameKind {
+    let sh = ui.FakeShell {}
+    let app: GalTest = g
+    w.invalidate()
+    w.input_with(mut app, .Tick { now_ns: at_ms * 1_000_000u64 }, gt_draw, gt_on)
+    w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+}
+
+priv fn gt_step(mut w: ui.Scene<Msg>, g: GalTest) -> ui.engine.FrameKind {
+    let sh = ui.FakeShell {}
+    w.step_with(g, mut sh, ui.OutlineText {}, gt_draw)
+}
+
+priv fn gt_row(w: ui.Scene<Msg>, line: u64) -> ui.Id {
+    ui.key("root").child("results").index(line)
+}
+
+priv fn gt_card(w: ui.Scene<Msg>, i: u64, cols: u64) -> ui.Id {
+    gt_row(w, i / cols).child("card").index(i)
+}
+
+priv fn gt_cover(w: ui.Scene<Msg>, i: u64, cols: u64) -> ui.Id {
+    gt_card(w, i, cols).child("sheet").child("stage").child("cover")
+}
+
+priv fn gt_tile(w: ui.Scene<Msg>, i: u64, cols: u64) -> ui.Id {
+    gt_card(w, i, cols).child("sheet").child("stage").child("tile")
+}
+
+priv fn gt_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return ui.Rect.zero()
+    }
+    r
+}
+
+priv fn gt_click(mut w: ui.Scene<Msg>, mut g: GalTest, x: f32, y: f32) {
+    w.input_with(mut g, .Move { x, y }, gt_draw, gt_on)
+    w.input_with(mut g, .Down { x, y }, gt_draw, gt_on)
+    w.input_with(mut g, .Up { x, y }, gt_draw, gt_on)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(g, mut sh, ui.OutlineText {}, gt_draw)
+}
+
+test "columns land five at 940 and six at 1130 and sizes stay close to 175" {
+    assert gallery_cols(940.0) == 5u64
+    assert gallery_cols(1130.0) == 6u64
+    let w5 = gallery_width(940.0, 5u64)
+    let w6 = gallery_width(1130.0, 6u64)
+    assert (w5 - 175.2).abs() < 0.01
+    assert (w6 - 175.0).abs() < 0.01
+    assert (w5 * 5.0 + 16.0 * 4.0 - 940.0).abs() < 0.02
+    assert (w6 * 6.0 + 16.0 * 5.0 - 1130.0).abs() < 0.02
+    // Sweep widths: covers stay composed and never collapse.
+    for a in 320..2400u64 {
+        let avail = a.to_f32()
+        let cols = gallery_cols(avail)
+        let w = gallery_width(avail, cols)
+        assert cols >= 1u64 && cols <= 12u64
+        assert w > 100.0
+        assert cols == 1u64 || w <= 191.0
+        assert w * cols.to_f32() + 16.0 * (cols - 1u64).to_f32() <= avail + 0.02
+    }
+    assert gallery_cols(-5.0) == 1u64
+    assert gallery_width(0.0, 4u64) == 0.0
+}
+
+test "quiet captions prefer resume state, then year and first genre" {
+    let item = Item { year: "2024", genres: ["Science Fiction", "Drama"] }
+    assert gallery_caption(item, Card {}) == "2024  ·  Science Fiction"
+    assert gallery_caption(item, Card { caption: "Resume  12:05" }) == "Resume  12:05"
+    assert gallery_caption(item, Card { caption: "Watched" }) == "Watched"
+    let bare = Item { year: "", genres: [] }
+    assert gallery_caption(bare, Card {}) == ""
+    assert gallery_caption(Item { year: "", genres: ["Music"] }, Card {}) == "Music"
+    assert gallery_caption(Item { year: "2021", genres: ["", "Mystery"] }, Card {}) == "2021  ·  Mystery"
+    assert gallery_caption(Item { year: "2021", genres: ["", "  "] }, Card {}) == "2021"
+}
+
+test "stagger, easing and reveal math are bounded and settle" {
+    assert gallery_delay_ms(0u64, 5u64) == 0u64
+    assert gallery_delay_ms(4u64, 5u64) == 168u64
+    assert gallery_delay_ms(44u64, 5u64) == 300u64
+    assert gallery_delay_ms(400u64, 6u64) == 300u64
+    assert gallery_progress(100u64, 100u64, 500u64) == 0.0
+    assert gallery_progress(600u64, 100u64, 500u64) == 1.0
+    let mid = gallery_progress(350u64, 100u64, 500u64)
+    assert mid > 0.5 && mid < 1.0
+    let last: f32 = 0.0
+    for ms in 0..700u64 {
+        let p = gallery_progress(ms, 100u64, 500u64)
+        assert p >= last && p >= 0.0 && p <= 1.0
+        last = p
+    }
+    for ms in 0..3200u64 {
+        let wave = gallery_wave(ms, 40u64, 1500u64)
+        assert wave >= 0.0 && wave <= 1.0
+    }
+}
+
+test "gallery lays out five aligned columns with readable covers and generous hit targets" {
+    let g = GalTest { n: 12 }
+    let w = ui.Scene.open<Msg>(2048, 996.0, 900.0)
+    w.prefer(.Instant)
+    let _ = gt_frame(mut w, g, 10)
+    let h = gallery_width(940.0, 5u64) * 1.5
+    let first: ui.Rect = ui.Rect.zero()
+    for i in 0..5u64 {
+        let r = gt_rect(w, gt_cover(w, i, 5u64))
+        assert (r.w - 175.2).abs() < 0.05
+        assert (r.h - h).abs() < 0.1
+        if i == 0u64 { first = r } else {
+            assert (r.x - (first.x + 191.2 * i.to_f32())).abs() < 0.1
+            assert r.y == first.y
+        }
+    }
+    let second_row = gt_rect(w, gt_cover(w, 5u64, 5u64))
+    assert second_row.x == first.x
+    assert second_row.y > first.y + h
+    assert (second_row.y - first.y - (gallery_cell_h(175.2) + 18.0)).abs() < 0.1
+    // Title and caption sit under the cover, left aligned with it.
+    let name = gt_rect(w, gt_card(w, 0u64, 5u64).child("sheet").child("name"))
+    let caption = gt_rect(w, gt_card(w, 0u64, 5u64).child("sheet").child("meta").child("caption"))
+    assert name.x == first.x && caption.x == first.x
+    assert name.y >= first.y + h
+    assert caption.y > name.y
+    assert caption.y + caption.h <= second_row.y
+    // Heart hit target is 28x28 and sits in the meta row; no trash outside history.
+    let save = gt_rect(w, gt_card(w, 0u64, 5u64).child("sheet").child("meta").child("save"))
+    assert save.w == 28.0 && save.h == 28.0
+    assert save.x + save.w <= first.x + 175.3
+    assert w.rect_of(gt_card(w, 0u64, 5u64).child("sheet").child("meta").child("remove")) is .None
+}
+
+test "cover, title, heart and history trash route Select, Save and Remove" {
+    let w = ui.Scene.open<Msg>(2048, 996.0, 900.0)
+    w.prefer(.Instant)
+    let app = GalTest { n: 12, history: true }
+    let _ = gt_frame(mut w, app, 10)
+    let cover = gt_rect(w, gt_cover(w, 1u64, 5u64))
+    gt_click(mut w, mut app, cover.x + cover.w * 0.5, cover.y + cover.h * 0.5)
+    assert app.kind == 1u64 && app.last == 1u64
+    let save_id = gt_card(w, 1u64, 5u64).child("sheet").child("meta").child("save")
+    let remove_id = gt_card(w, 1u64, 5u64).child("sheet").child("meta").child("remove")
+    let save = gt_rect(w, save_id)
+    let remove = gt_rect(w, remove_id)
+    assert save.w == 28.0 && save.h == 28.0
+    assert remove.w == 28.0 && remove.h == 28.0
+    gt_click(mut w, mut app, save.x + 14.0, save.y + 14.0)
+    assert app.kind == 2u64 && app.last == 1u64
+    gt_click(mut w, mut app, remove.x + 14.0, remove.y + 14.0)
+    assert app.kind == 3u64 && app.last == 1u64
+    let name_id = gt_card(w, 1u64, 5u64).child("sheet").child("name")
+    let name = gt_rect(w, name_id)
+    gt_click(mut w, mut app, name.x + 20.0, name.y + 8.0)
+    assert app.kind == 1u64 && app.last == 1u64
+    // Favorites have no trash action and their heart still routes Save.
+    let fav = GalTest { n: 12 }
+    let _ = gt_frame(mut w, fav, 20)
+    let save_fav = gt_rect(w, gt_card(w, 1u64, 5u64).child("sheet").child("meta").child("save"))
+    gt_click(mut w, mut app, save_fav.x + 14.0, save_fav.y + 14.0)
+    assert app.kind == 2u64 && app.last == 1u64
+}
+
+test "arrival reveal rises and fades with column stagger, and reduced motion lands at once" {
+    let w = ui.Scene.open<Msg>(2048, 996.0, 900.0)
+    w.prefer(.Instant)
+    let g = GalTest { n: 12, elapsed: 0, arrived: 0 }
+    let _ = gt_frame(mut w, g, 10)
+    let r0 = gt_rect(w, gt_cover(w, 0u64, 5u64))
+    let r4 = gt_rect(w, gt_cover(w, 4u64, 5u64))
+    assert r0.y == r4.y && r0.w == r4.w
+    // Mid stagger: first card has started, fifth column has not.
+    let gm = GalTest { n: 12, elapsed: 120, arrived: 0 }
+    let _ = gt_frame(mut w, gm, 20)
+    let m0 = gt_rect(w, gt_cover(w, 0u64, 5u64))
+    let m4 = gt_rect(w, gt_cover(w, 4u64, 5u64))
+    assert m0.y < r0.y - 4.0
+    assert m4.y == r4.y
+    // Settled: everything is at rest twelve pixels higher than the first frame.
+    let gs = GalTest { n: 12, elapsed: 1200, arrived: 0 }
+    let _ = gt_frame(mut w, gs, 30)
+    let s0 = gt_rect(w, gt_cover(w, 0u64, 5u64))
+    let s4 = gt_rect(w, gt_cover(w, 4u64, 5u64))
+    assert (r0.y - s0.y - 12.0).abs() < 0.05
+    assert s0.y == s4.y && s0.w == r0.w
+    // Reduced motion at page start is already settled.
+    let gr = GalTest { n: 12, elapsed: 0, arrived: 0, reduced: true }
+    let _ = gt_frame(mut w, gr, 40)
+    let rr0 = gt_rect(w, gt_cover(w, 0u64, 5u64))
+    let rr4 = gt_rect(w, gt_cover(w, 4u64, 5u64))
+    assert rr0.y == rr4.y && (rr0.y - s0.y).abs() < 0.05
+}
+
+test "poster cards wait in aligned placeholders, then reveal from arrived_ms" {
+    let w = ui.Scene.open<Msg>(2048, 996.0, 900.0)
+    w.prefer(.Instant)
+    let gw = GalTest { n: 12, elapsed: 300, remote: true }
+    let _ = gt_frame(mut w, gw, 10)
+    let card0 = gt_card(w, 0u64, 5u64)
+    let tile = gt_rect(w, gt_tile(w, 0u64, 5u64))
+    assert w.rect_of(card0.child("sheet").child("name")) is .None
+    assert w.rect_of(card0.child("sheet").child("meta").child("save")) is .None
+    assert (tile.w - 175.2).abs() < 0.05
+    // After the grace window cards fall back to placeholder art without stalling.
+    let gl = GalTest { n: 12, elapsed: 3000, remote: true }
+    let _ = gt_frame(mut w, gl, 20)
+    assert w.rect_of(card0.child("sheet").child("name")) is .Some(_)
+    // Uploaded art anchors the reveal to arrived_ms with the same column stagger.
+    let ga = GalTest { n: 12, elapsed: 600, arrived: 500, remote: true }
+    let _ = gt_frame(mut w, ga, 30)
+    assert w.rect_of(card0.child("sheet").child("name")) is .Some(_)
+    assert w.rect_of(gt_card(w, 4u64, 5u64).child("sheet").child("name")) is .None
+    let done = GalTest { n: 12, elapsed: 1300, arrived: 500, remote: true }
+    let _ = gt_frame(mut w, done, 40)
+    assert w.rect_of(gt_card(w, 4u64, 5u64).child("sheet").child("name")) is .Some(_)
+    // Late art does not re-hide a card that already fell back to its placeholder.
+    let late = GalTest { n: 12, elapsed: 3300, arrived: 3000, remote: true }
+    let _ = gt_frame(mut w, late, 50)
+    assert w.rect_of(card0.child("sheet").child("name")) is .Some(_)
+}
+
+test "loading placeholders align exactly with gallery covers" {
+    let w = ui.Scene.open<Msg>(2048, 996.0, 900.0)
+    w.prefer(.Instant)
+    let g = GalTest { n: 12, elapsed: 5000 }
+    let _ = gt_frame(mut w, g, 10)
+    let c0 = gt_rect(w, gt_cover(w, 0u64, 5u64))
+    let c1 = gt_rect(w, gt_cover(w, 1u64, 5u64))
+    let c5 = gt_rect(w, gt_cover(w, 5u64, 5u64))
+    let gl = GalTest { n: 0, elapsed: 700, loading: true }
+    let _ = gt_frame(mut w, gl, 20)
+    let t0 = gt_rect(w, gt_tile(w, 0u64, 5u64))
+    let t1 = gt_rect(w, gt_tile(w, 1u64, 5u64))
+    let t5 = gt_rect(w, gt_tile(w, 5u64, 5u64))
+    assert (t0.x - c0.x).abs() < 0.05 && (t0.y - c0.y).abs() < 0.05
+    assert (t0.w - c0.w).abs() < 0.05 && (t0.h - c0.h).abs() < 0.05
+    assert (t1.x - c1.x).abs() < 0.05 && (t5.y - c5.y).abs() < 0.05
+    let t10 = gt_rect(w, gt_tile(w, 10u64, 5u64))
+    assert t10.y > t0.y
+}
+
+test "hover lifts and scales the cover through View.spring, then settles back" {
+    let w = ui.Scene.open<Msg>(2048, 996.0, 900.0)
+    let g = GalTest { n: 12, elapsed: 5000 }
+    let _ = gt_frame(mut w, g, 1000)
+    let base = gt_rect(w, gt_cover(w, 1u64, 5u64))
+    let cx = base.x + base.w * 0.5
+    let cy = base.y + base.h * 0.5
+    w.input_with(mut g, .Move { x: cx, y: cy }, gt_draw, gt_on)
+    let _ = gt_step(mut w, g)
+    let _ = gt_frame(mut w, g, 1016)
+    let mid = gt_rect(w, gt_cover(w, 1u64, 5u64))
+    assert mid.w > base.w && mid.w < base.w * (1.0 + HOVER_SCALE)
+    assert mid.y < base.y
+    let _ = gt_frame(mut w, g, 1050)
+    let _ = gt_frame(mut w, g, 1600)
+    let up = gt_rect(w, gt_cover(w, 1u64, 5u64))
+    assert (up.w - base.w * (1.0 + HOVER_SCALE)).abs() < 0.05
+    assert up.y < base.y - 2.0
+    // Cover center stays inside its column gutter and the neighbouring cover is untouched.
+    let other = gt_rect(w, gt_cover(w, 0u64, 5u64))
+    assert other.w == base.w && other.y == base.y
+    // Leaving the card springs it back to rest.
+    w.input_with(mut g, .Move { x: -1.0, y: -1.0 }, gt_draw, gt_on)
+    let _ = gt_step(mut w, g)
+    let _ = gt_frame(mut w, g, 1616)
+    let _ = gt_frame(mut w, g, 2200)
+    let back = gt_rect(w, gt_cover(w, 1u64, 5u64))
+    assert (back.w - base.w).abs() < 0.02 && (back.y - base.y).abs() < 0.02
+    // Edge columns grow inward, staying inside the scroll's horizontal bounds.
+    let first_base = gt_rect(w, gt_cover(w, 0u64, 5u64))
+    w.input_with(mut g, .Move { x: first_base.x + first_base.w * 0.5, y: first_base.y + first_base.h * 0.5 }, gt_draw, gt_on)
+    let _ = gt_step(mut w, g)
+    let _ = gt_frame(mut w, g, 2216)
+    let _ = gt_frame(mut w, g, 2800)
+    let first_up = gt_rect(w, gt_cover(w, 0u64, 5u64))
+    assert first_up.w > first_base.w + 4.0
+    assert first_up.x >= first_base.x - 0.01
+    let last_base = gt_rect(w, gt_cover(w, 4u64, 5u64))
+    w.input_with(mut g, .Move { x: first_base.x + 1.0, y: first_base.y + 1.0 }, gt_draw, gt_on)
+    let _ = gt_step(mut w, g)
+    let _ = gt_frame(mut w, g, 2816)
+    w.input_with(mut g, .Move { x: last_base.x + last_base.w * 0.5, y: last_base.y + last_base.h * 0.5 }, gt_draw, gt_on)
+    let _ = gt_step(mut w, g)
+    let _ = gt_frame(mut w, g, 2832)
+    let _ = gt_frame(mut w, g, 3400)
+    let last_up = gt_rect(w, gt_cover(w, 4u64, 5u64))
+    assert last_up.w > last_base.w + 4.0
+    assert last_up.x + last_up.w <= last_base.x + last_base.w + 0.02
+}
+
+test "reduced motion snaps hover feedback without a spring" {
+    let w = ui.Scene.open<Msg>(2048, 996.0, 900.0)
+    let g = GalTest { n: 12, elapsed: 5000, reduced: true }
+    let _ = gt_frame(mut w, g, 1000)
+    let base = gt_rect(w, gt_cover(w, 2u64, 5u64))
+    w.input_with(mut g, .Move { x: base.x + base.w * 0.5, y: base.y + base.h * 0.5 }, gt_draw, gt_on)
+    let _ = gt_step(mut w, g)
+    let _ = gt_frame(mut w, g, 1016)
+    let hot = gt_rect(w, gt_cover(w, 2u64, 5u64))
+    assert (hot.w - base.w * (1.0 + HOVER_SCALE)).abs() < 0.05
+    assert !w.wants_frame_now()
+}

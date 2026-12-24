@@ -1,0 +1,124 @@
+namespace app
+
+// Texture handles live only in the active stage. A back-stack page keeps
+// the selected slide index, so it never references released GPU resources.
+@derive(Copy)
+pub struct Slide {
+    pub index: u64 = 0
+    pub image: ui.ImageId = ui.ImageId { raw: 0 }
+    pub arrived: u64 = 0
+}
+
+pub struct Stage {
+    pub slides: Vec<Slide> = []
+    pub previous: u64 = 0
+    pub since: u64 = 0
+    pub detail: str = ""
+}
+
+priv fn details(route: str) -> bool {
+    route == "streams" || route == "episodes" || route == "subtitles"
+}
+
+priv fn wide_url(item: Item) -> str {
+    for url in [item.backdrop.clone(), item.poster.clone()] {
+        if url.starts_with("https://") && url.len() < 2048 && !url.contains("\0") { return url.clone() }
+    }
+    ""
+}
+
+priv fn feature_set(page: Page) -> Vec<Slide> {
+    let out: Vec<Slide> = []
+    if details(page.route) { return [Slide {}] }
+    if !catalog(page.route) || !page.query.is_empty() || page.offset >= page.items.len() { return out }
+    // Start with well-described features with a landscape still; preserve
+    // provider order within each group and keep the original gallery indices.
+    let count = std.num.min(page.items.len() - page.offset, 14u64)
+    for pass in 0..3u64 {
+        for i in 0..count {
+            let movie = page.items[page.offset+i]
+            let group = if !movie.backdrop.starts_with("https://") { 2u64 }
+                else if movie.rating.is_empty() || movie.description.is_empty() { 1u64 } else { 0u64 }
+            if group != pass || movie.title.is_empty() || wide_url(movie).is_empty() { continue }
+            out.push(Slide { index: i })
+            if out.len() == 5 { return out }
+        }
+    }
+    out
+}
+
+priv fn clear_stage(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
+    stop_child(mut rt.backdrops)
+    for slide in s.stage.slides {
+        if slide.image.raw != 0 { sh.release_image(slide.image) }
+    }
+    s.stage = Stage {}
+}
+
+priv fn prepare_stage(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
+    let detail = details(s.page.route)
+    if detail && !s.stage.detail.is_empty() && s.stage.detail == s.page.selected.key { return }
+    clear_stage(mut s, mut rt, mut sh)
+    s.stage.slides = feature_set(s.page)
+    if s.page.feature >= s.stage.slides.len() { s.page.feature = 0 }
+    if s.stage.slides.is_empty() { return }
+    if detail { s.stage.detail = s.page.selected.key.clone() }
+    s.stage.previous = s.page.feature
+    s.stage.since = s.now_ms
+    let args: Vec<str> = ["--backdrops", "${rt.cache}/Backdrops"]
+    for slide in s.stage.slides {
+        if detail { args.push(wide_url(s.page.selected)) }
+        else { args.push(wide_url(s.page.items[s.page.offset + slide.index])) }
+    }
+    launch(mut rt.backdrops, "${rt.bin}/bloodstream-posters", args)
+}
+
+priv fn receive_art(mut s: State, mut rt: Runtime, mut sh: ui.Window, wide: bool) -> bool needs { Services } {
+    let lines = if wide { read_child(mut rt.backdrops) } else { read_child(mut rt.posters) }
+    let changed = false
+    for line in lines.lines() {
+        let parts = line.split(" ")
+        if parts.len() != 2 || parts[1].contains("/") || !parts[1].ends_with(".rgba") { continue }
+        let i = std.num.parse_u64(parts[0]) ?? BATCH
+        let dir = if wide { "Backdrops" } else { "Posters" }
+        let width = if wide { 1344u64 } else { 320u64 }
+        let bytes = width * 480 * 4
+        let data = std.sys.Fs.read_regular_bounded_nofollow("${rt.cache}/$dir/${parts[1]}", bytes) ?? std.bytes.Bytes.new()
+        if data.len() != bytes { continue }
+        if wide {
+            if i >= s.stage.slides.len() || s.stage.slides[i].image.raw != 0 { continue }
+            s.stage.slides[i].image = sh.upload_image(data.view_of(), 1344, 480)
+            s.stage.slides[i].arrived = s.now_ms
+            if i != s.page.feature { continue }
+            s.animate_until = s.now_ms + 1450
+        } else {
+            if i >= s.cards.len() || s.cards[i].image.raw != 0 { continue }
+            s.cards[i].image = sh.upload_image(data.view_of(), 320, 480)
+            s.cards[i].arrived_ms = s.elapsed_ms
+            s.animate_until = std.num.max(s.animate_until, s.now_ms + 820)
+        }
+        changed = true
+    }
+    changed
+}
+
+priv fn change_feature(mut s: State, index: u64) {
+    if index >= s.stage.slides.len() || index == s.page.feature { return }
+    s.stage.previous = s.page.feature
+    s.page.feature = index
+    s.stage.since = s.now_ms
+    s.animate_until = s.now_ms + 1450
+}
+
+test "spotlight keeps gallery indices and skips search results" {
+    let page = Page {}
+    page.items.push(Item { title: "Poster only", poster: "https://a.test/p" })
+    page.items.push(Item { title: "Wide", backdrop: "https://a.test/b", rating: "7.9", description: "Sample" })
+    let slides = feature_set(page)
+    assert slides.len() == 2 && slides[0].index == 1 && slides[1].index == 0
+    page.query = "Wide"
+    assert feature_set(page).is_empty()
+    page.query = ""
+    page.offset = 1
+    assert feature_set(page)[0].index == 0
+}

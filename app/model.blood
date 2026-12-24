@@ -13,6 +13,9 @@ pub struct Item {
     pub index: i64 = -1
     pub url: str = ""
     pub genres: Vec<str> = []
+    pub backdrop: str = ""
+    pub runtime: str = ""
+    pub rating: str = ""
 }
 
 pub struct Page {
@@ -24,6 +27,7 @@ pub struct Page {
     pub subtitle: str = ""
     pub subtitle_label: str = ""
     pub personalized: bool = false
+    pub feature: u64 = 0
 }
 
 pub struct Card {
@@ -31,6 +35,7 @@ pub struct Card {
     pub saved: bool = false
     pub caption: str = ""
     pub percent: u64 = 0
+    pub arrived_ms: u64 = 0
 }
 
 pub enum Msg {
@@ -53,6 +58,8 @@ pub enum Msg {
     Recommend
     Stop
     Theme
+    Motion
+    Feature(u64)
     Autoplay
     Quality
     Clear
@@ -63,6 +70,7 @@ pub struct Preferences {
     pub light: bool = false
     pub autoplay: bool = false
     pub quality: u64 = 0
+    pub reduce_motion: bool = false
 }
 
 pub struct State {
@@ -79,6 +87,14 @@ pub struct State {
     pub status: str = ""
     pub error: str = ""
     pub revision: u64 = 0
+    pub now_ms: u64 = 0
+    pub page_ms: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub animate_until: u64 = 0
+    pub reduced: bool = false
+    pub play_percent: f32 = 0.0
+    pub stage: Stage = Stage {}
+    pub display_face: u8 = ui.FACE_BOLD
 }
 
 pub const BATCH: u64 = 36
@@ -98,6 +114,18 @@ pub fn clock(seconds: u64) -> str {
 pub fn short(text: str, n: u64) -> str {
     if text.len() <= n { return text.clone() }
     "${text[0..text.floor_char_boundary(n)]}…"
+}
+
+// Prefer a word boundary for two-line copy without letting a long first
+// word collapse the preview to a single syllable.
+pub fn excerpt(text: str, n: u64) -> str {
+    let clean = text.trim()
+    if clean.len() <= n { return clean.clone() }
+    let limit = clean.floor_char_boundary(n)
+    let cut = limit
+    while cut > 0 && clean.byte(cut-1) != 32 { cut -= 1 }
+    if cut < limit / 2 { cut = limit }
+    "${clean[0..cut].trim()}…"
 }
 
 pub fn quality_label(q: u64) -> str {
@@ -125,6 +153,20 @@ test "progress and international titles" {
     assert short("Léon", 2) == "L…"
     let row = Item { r#type: "movie", title: "Léon" }
     assert std.json.encode(row).contains("\"type\":\"movie\"")
+}
+
+test "excerpt ends between words when there is room" {
+    assert excerpt("Short film", 18) == "Short film"
+    assert excerpt("A longer description for a film", 17) == "A longer…"
+    assert excerpt("Superlongunbrokenword", 8) == "Superlon…"
+    assert excerpt("中文影片简介没有空格", 9).ends_with("…")
+}
+
+test "settings and titles saved before the artwork update still open" {
+    let prefs = std.json.decode<Preferences>("{\"light\":true,\"autoplay\":true,\"quality\":2}")?
+    assert prefs.light && prefs.quality == 2 && !prefs.reduce_motion
+    let item = std.json.decode<Item>("{\"key\":\"one\",\"title\":\"Old\",\"type\":\"movie\",\"id\":\"\",\"poster\":\"\",\"description\":\"\",\"year\":\"\",\"source\":\"\",\"index\":-1,\"url\":\"\",\"genres\":[]}")?
+    assert item.title == "Old" && item.backdrop.is_empty()
 }
 
 // Use only local genre matches. Keep the provider order for ties and put

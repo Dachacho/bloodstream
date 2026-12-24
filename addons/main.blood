@@ -13,6 +13,9 @@ pub struct Item {
     index: i64 = -1
     url: str = ""
     genres: Vec<str> = []
+    backdrop: str = ""
+    runtime: str = ""
+    rating: str = ""
 }
 
 @derive(std.Json)
@@ -795,6 +798,9 @@ priv fn normalize_catalog_meta(meta: std.json.Value, requested_type: str, tag: s
         description: mut_desc,
         year: year,
         genres: genres,
+        backdrop: obj_text(meta, "background").trim(),
+        runtime: obj_text(meta, "runtime").trim(),
+        rating: obj_text(meta, "imdbRating").trim(),
     })
 }
 
@@ -882,6 +888,9 @@ priv fn normalize_movie_details(meta: std.json.Value, fallback_id: str, tag: str
         poster: mut_poster,
         description: mut_desc,
         year: meta_year(meta),
+        backdrop: obj_text(meta, "background").trim(),
+        runtime: obj_text(meta, "runtime").trim(),
+        rating: obj_text(meta, "imdbRating").trim(),
     }
 }
 
@@ -925,6 +934,8 @@ priv fn normalize_episode(video: std.json.Value, meta: std.json.Value, tag: str)
         poster: mut_poster,
         description: mut_desc,
         year: mut_year,
+        backdrop: obj_text(video, "thumbnail").trim(),
+        runtime: obj_text(video, "runtime").trim(),
     })
 }
 
@@ -1060,6 +1071,7 @@ priv fn calendar_row(video: std.json.Value, meta: std.json.Value, series_title: 
             poster: poster,
             description: base.description,
             year: date_text,
+            backdrop: base.backdrop,
         },
         day: day,
         seq: seq,

@@ -1,0 +1,379 @@
+namespace app
+
+// Bloodstream's hand-drawn motion vocabulary: the vermilion signal mark, the
+// now-playing transport footer, and the film-gate loader. All motion is a pure
+// function of s.now_ms (from app start), s.elapsed_ms (from page start) and
+// s.reduced; no extra state, no effects.
+
+priv fn vermilion(p: Palette) -> ui.Color {
+    if p.light { rgb(211, 47, 36) } else { rgb(238, 72, 54) }
+}
+
+priv fn span(x: f32, a: f32, b: f32) -> f32 {
+    std.f32.clamp((x - a) / (b - a), 0.0, 1.0)
+}
+
+priv fn ease_out_cubic(x: f32) -> f32 {
+    let t = std.f32.clamp(x, 0.0, 1.0)
+    let u = 1.0 - t
+    1.0 - u * u * u
+}
+
+priv fn ease_out_back(x: f32) -> f32 {
+    let t = std.f32.clamp(x, 0.0, 1.0)
+    let u = t - 1.0
+    1.0 + 2.70158 * u * u * u + 1.70158 * u * u
+}
+
+priv fn smooth(x: f32) -> f32 {
+    let t = std.f32.clamp(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn mix_ink(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
+    ui.Color.mix_srgb(a, b, std.f32.clamp(t, 0.0, 1.0))
+}
+
+priv fn sweep_pt(pt: ui.canvas.Pt, pivot: ui.canvas.Pt, k: f32, dx: f32) -> ui.canvas.Pt {
+    let q = ui.canvas.Pt.scale(pt, pivot, k, k)
+    ui.canvas.Pt.new(q.x + dx, q.y)
+}
+
+// Draws a closed rounded rectangle outline as eight strokes.
+priv fn round_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    let rr = std.f32.min(r, std.f32.min(w, h) * 0.5)
+    let x1 = x + w
+    let y1 = y + h
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x + rr, y), ui.canvas.Pt.new(x1 - rr, y), st)
+    ui.canvas.Ctx.quad_bezier(mut c, ui.canvas.Pt.new(x1 - rr, y), ui.canvas.Pt.new(x1, y), ui.canvas.Pt.new(x1, y + rr), st)
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y + rr), ui.canvas.Pt.new(x1, y1 - rr), st)
+    ui.canvas.Ctx.quad_bezier(mut c, ui.canvas.Pt.new(x1, y1 - rr), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1 - rr, y1), st)
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1 - rr, y1), ui.canvas.Pt.new(x + rr, y1), st)
+    ui.canvas.Ctx.quad_bezier(mut c, ui.canvas.Pt.new(x + rr, y1), ui.canvas.Pt.new(x, y1), ui.canvas.Pt.new(x, y1 - rr), st)
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x, y1 - rr), ui.canvas.Pt.new(x, y + rr), st)
+    ui.canvas.Ctx.quad_bezier(mut c, ui.canvas.Pt.new(x, y + rr), ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + rr, y), st)
+}
+
+// The brand mark: a forward-swept play glyph carved from three vermilion
+// tapered streaks (a lens stem and two wind-swept wings) with a slim ivory
+// signal needle between them. It opens over 650 ms from page start.
+priv fn mark_paint(mut c: ui.canvas.Ctx, p: Palette, s: State) {
+    let t_raw = if s.reduced { 1.0 } else { s.elapsed_ms.to_f32() / 650.0 }
+    let t = std.f32.clamp(t_raw, 0.0, 1.0)
+    if t <= 0.0 { return }
+    let red = vermilion(p)
+    let center = ui.canvas.Pt.new(16.0, 16.0)
+
+    // Stem: a vertical lens that unfolds from the centre.
+    let stem = ease_out_cubic(span(t, 0.0, 0.5))
+    let stem_a = ease_out_cubic(span(t, 0.0, 0.3))
+    if stem_a > 0.005 {
+        let sy = 0.08 + 0.92 * stem
+        let top = ui.canvas.Pt.scale(ui.canvas.Pt.new(7.3, 5.9), center, 1.0, sy)
+        let bot = ui.canvas.Pt.scale(ui.canvas.Pt.new(7.3, 26.1), center, 1.0, sy)
+        let mr = ui.canvas.Pt.scale(ui.canvas.Pt.new(9.15, 16.0), center, 1.0, sy)
+        let ml = ui.canvas.Pt.scale(ui.canvas.Pt.new(5.45, 16.0), center, 1.0, sy)
+        let ink = ui.Color.with_alpha(red, stem_a)
+        ui.canvas.Ctx.tri_solid(mut c, top, mr, bot, ink, 0u32)
+        ui.canvas.Ctx.tri_solid(mut c, top, bot, ml, ink, 0u32)
+    }
+
+    // Upper and lower swept wings open from the stem with a slight overshoot.
+    let pivot = ui.canvas.Pt.new(9.6, 16.0)
+    let up_e = ease_out_back(span(t, 0.1, 0.66))
+    let up_a = smooth(span(t, 0.1, 0.42))
+    if up_a > 0.005 {
+        let k = 0.32 + 0.68 * up_e
+        let dx = -3.4 * (1.0 - ease_out_cubic(span(t, 0.1, 0.66)))
+        let u0 = sweep_pt(ui.canvas.Pt.new(9.9, 7.2), pivot, k, dx)
+        let u1 = sweep_pt(ui.canvas.Pt.new(18.6, 10.2), pivot, k, dx)
+        let ut = sweep_pt(ui.canvas.Pt.new(26.5, 15.4), pivot, k, dx)
+        let ui_in = sweep_pt(ui.canvas.Pt.new(10.9, 12.2), pivot, k, dx)
+        let ink = ui.Color.with_alpha(red, up_a)
+        ui.canvas.Ctx.tri_solid(mut c, u0, u1, ut, ink, 0u32)
+        ui.canvas.Ctx.tri_solid(mut c, u0, ut, ui_in, ink, 0u32)
+    }
+    let lo_e = ease_out_back(span(t, 0.18, 0.74))
+    let lo_a = smooth(span(t, 0.18, 0.5))
+    if lo_a > 0.005 {
+        let k = 0.32 + 0.68 * lo_e
+        let dx = -3.4 * (1.0 - ease_out_cubic(span(t, 0.18, 0.74)))
+        let l0 = sweep_pt(ui.canvas.Pt.new(9.9, 24.8), pivot, k, dx)
+        let l1 = sweep_pt(ui.canvas.Pt.new(18.6, 21.8), pivot, k, dx)
+        let lt = sweep_pt(ui.canvas.Pt.new(26.5, 16.6), pivot, k, dx)
+        let li = sweep_pt(ui.canvas.Pt.new(10.9, 19.8), pivot, k, dx)
+        let ink = ui.Color.with_alpha(red, lo_a)
+        ui.canvas.Ctx.tri_solid(mut c, l0, l1, lt, ink, 0u32)
+        ui.canvas.Ctx.tri_solid(mut c, l0, lt, li, ink, 0u32)
+    }
+
+    // Signal needle: an ivory taper that slides forward and locks in last.
+    let needle_e = ease_out_back(span(t, 0.5, 1.0))
+    let needle_a = smooth(span(t, 0.5, 0.78))
+    if needle_a > 0.005 {
+        let n_dx = -3.2 * (1.0 - ease_out_cubic(span(t, 0.5, 1.0)))
+        let np = ui.canvas.Pt.new(12.2, 16.0)
+        let nt = ui.canvas.Pt.new(21.2, 16.0)
+        let k = 0.45 + 0.55 * needle_e
+        let a = sweep_pt(ui.canvas.Pt.new(12.2, 15.05), np, k, n_dx)
+        let b = sweep_pt(nt, np, k, n_dx)
+        let d = sweep_pt(ui.canvas.Pt.new(12.2, 16.95), np, k, n_dx)
+        let ink = ui.Color.with_alpha(p.ink, needle_a * 0.94)
+        ui.canvas.Ctx.tri_solid(mut c, a, b, d, ink, 0u32)
+    }
+}
+
+priv fn signal_mark(mut v: ui.View<Msg>, p: Palette, s: State) {
+    v.canvas("signal-mark", ui.Size { w: 32.0, h: 32.0 }, |mut c, _| {
+        mark_paint(mut c, p, s)
+    })
+}
+
+// Reserved 0..1 playback ratio from s.play_percent (0..100).
+priv fn play_ratio(s: State) -> f32 {
+    let v = s.play_percent
+    if !(v > 0.0) { return 0.0 }
+    if v >= 100.0 { return 1.0 }
+    v / 100.0
+}
+
+// Capsule equalizer: nine (or seven) slim vertical bars centred vertically.
+// Only s.playing && !s.reduced moves; otherwise it rests as a calm static contour.
+priv fn levels_paint(mut c: ui.canvas.Ctx, p: Palette, s: State, w: f32, h: f32, n: u64) {
+    let red = vermilion(p)
+    let live = s.playing && !s.reduced
+    let t = s.now_ms.to_f32() / 1000.0
+    let mid = h * 0.5
+    let pitch = w / n.to_f32()
+    let mid_i = n / 2
+    for i in 0..n {
+        let ix = i.to_f32()
+        let u = (ix - (n.to_f32() - 1.0) * 0.5) / ((n.to_f32() - 1.0) * 0.5)
+        let env = 1.0 - 0.5 * u * u
+        let lvl = if live {
+            let w1 = std.f32.sin(t * 7.7 + ix * 1.31)
+            let w2 = std.f32.sin(t * 4.45 - ix * 0.83 + 1.3)
+            let raw = std.f32.clamp(0.5 + 0.31 * w1 + 0.19 * w2, 0.0, 1.0)
+            (0.14 + 0.86 * raw) * env
+        } else if s.playing {
+            let q = 0.5 + 0.5 * std.f32.sin(ix * 1.37 + 0.9)
+            (0.34 + 0.62 * q) * env
+        } else {
+            let q = 0.5 + 0.5 * std.f32.sin(ix * 1.6 + 0.5)
+            (0.16 + 0.22 * q) * env
+        }
+        let height = 3.4 + std.f32.clamp(lvl, 0.0, 1.0) * (h - 5.4)
+        let half = height * 0.5
+        let cx = pitch * (ix + 0.5)
+        let ink = if !s.playing {
+            ui.Color.with_alpha(p.quiet, 0.72)
+        } else if i + 1 == mid_i || i == mid_i || i == mid_i + 1 {
+            red
+        } else if i + 2 == mid_i || i == mid_i + 2 {
+            ui.Color.with_alpha(p.ink, 0.9)
+        } else {
+            ui.Color.with_alpha(p.quiet, 0.78)
+        }
+        let st = ui.canvas.StrokeStyle { width: 2.4, ink, caps: ui.CAP_ROUND }
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(cx, mid - half), ui.canvas.Pt.new(cx, mid + half), st)
+    }
+}
+
+// Full-width progress line with a vermilion fill, a breathing head marker and a
+// slim travelling ivory pulse along the rail while playing.
+priv fn progress_paint(mut c: ui.canvas.Ctx, p: Palette, s: State, w: f32, h: f32) {
+    let red = vermilion(p)
+    let y = h * 0.5
+    let x0 = 2.0
+    let x1 = std.f32.max(x0 + 1.0, w - 2.0)
+    let span_w = x1 - x0
+    let ratio = play_ratio(s)
+    let live = s.playing && !s.reduced
+    let t = s.now_ms.to_f32() / 1000.0
+    let track = ui.canvas.StrokeStyle { width: 2.0, ink: p.line, caps: ui.CAP_ROUND }
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), track)
+    let hx = x0 + span_w * ratio
+    if live {
+        let ph = t / 2.4 - std.f32.floor(t / 2.4)
+        let head = ph * 1.28 - 0.14
+        let s1 = std.f32.clamp(head, 0.0, 1.0)
+        let s0 = std.f32.clamp(head - 0.16, 0.0, 1.0)
+        let fade = std.f32.sin(3.14159265 * ph)
+        if s1 > s0 && fade > 0.01 {
+            let pulse = ui.canvas.StrokeStyle {
+                width: 1.6,
+                ink: ui.Color.with_alpha(p.ink, 0.40 * fade),
+                s0, s1, tail_feather_px: 14.0, caps: ui.CAP_ROUND,
+            }
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), pulse)
+        }
+    }
+    if ratio > 0.0 {
+        let fill = ui.canvas.StrokeStyle { width: 2.4, ink: red, caps: ui.CAP_ROUND }
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(hx, y), fill)
+    }
+    if s.playing {
+        let breath = if live { 0.5 + 0.5 * std.f32.sin(t * 5.2) } else { 0.5 }
+        let a = ui.canvas.Pt.new(hx, y - 0.02)
+        let b = ui.canvas.Pt.new(hx, y + 0.02)
+        let gap = ui.canvas.StrokeStyle { width: 8.0 + 1.2 * breath, ink: p.side, caps: ui.CAP_ROUND }
+        ui.canvas.Ctx.line(mut c, a, b, gap)
+        let dot = ui.canvas.StrokeStyle { width: 4.2 + 0.8 * breath, ink: red, caps: ui.CAP_ROUND }
+        ui.canvas.Ctx.line(mut c, a, b, dot)
+    } else if ratio > 0.0 {
+        let a = ui.canvas.Pt.new(hx, y - 0.02)
+        let b = ui.canvas.Pt.new(hx, y + 0.02)
+        let gap = ui.canvas.StrokeStyle { width: 7.5, ink: p.side, caps: ui.CAP_ROUND }
+        ui.canvas.Ctx.line(mut c, a, b, gap)
+        let dot = ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.with_alpha(p.quiet, 0.92), caps: ui.CAP_ROUND }
+        ui.canvas.Ctx.line(mut c, a, b, dot)
+    }
+}
+
+// Now-playing footer: responsive, full width of the main column, with a
+// custom level canvas, s.status, progress line and the Stop / Dismiss action.
+priv fn transport(mut v: ui.View<Msg>, p: Palette, s: State) {
+    // The footer is already mounted inside the padded main column. Its main
+    // width is therefore the view width available to this draw.
+    let main_w = std.f32.max(220.0, v.width())
+    let narrow = main_w < 560.0
+    let pad_x = if narrow { 12.0 } else { 14.0 }
+    let inner_w = std.f32.max(220.0, main_w - pad_x * 2.0)
+    let level_w = if narrow { 34.0 } else { 42.0 }
+    let level_h = 26.0
+    let bars: u64 = if narrow { 7u64 } else { 9u64 }
+    let show_pct = !narrow && main_w >= 640.0
+    let text_avail = inner_w - level_w - 22.0 - 78.0 - (if show_pct { 46.0 } else { 0.0 })
+    let max_chars = std.num.max(12u64, (std.f32.max(text_avail, 72.0) / 6.9).to_u64())
+    let font_size = if narrow { 12.0 } else { 13.0 }
+    let status_text = if s.status.is_empty() && s.playing { "Playing" } else { s.status }
+    let card = v.style(ui.Style {
+        bg: .Some(p.side),
+        radius: if narrow { 11.0 } else { 13.0 },
+        border_w: 1.0,
+        border: .Some(p.line),
+        clip_children: true,
+    })
+    v.col("transport-slot", ui.Box { w: .Fill, pad: ui.Insets { bottom: 14.0 } }) { mut v =>
+        v.col("transport", ui.Box { w: .Fill, style: card, pad: ui.Insets.xy(pad_x, 11.0), gap: 8.0 }) { mut v =>
+            v.row("deck", ui.Box { w: .Fill, align: .Center, gap: 11.0 }) { mut v =>
+                v.canvas("levels", ui.Size { w: level_w, h: level_h }, |mut c, _| {
+                    levels_paint(mut c, p, s, level_w, level_h, bars)
+                })
+                let stats = v.style(ui.Style { font: face(font_size, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+                v.text_box("stats", short(status_text, max_chars), .Fill, .Hug, stats)
+                if show_pct && s.playing {
+                    let pct = (play_ratio(s) * 100.0).round().to_u64()
+                    label(mut v, "pct", "$pct%", 12.0, ui.FACE_MEDIUM, p.quiet)
+                }
+                button(mut v, p, "stop", if s.playing { "Stop" } else { "Dismiss" }, false, .Stop)
+            }
+            v.canvas("progress", ui.Size { w: inner_w, h: 12.0 }, |mut c, _| {
+                progress_paint(mut c, p, s, inner_w, 12.0)
+            })
+        }
+    }
+}
+
+// Film-gate loader: a 35 mm strip of rounded frames and perforations runs
+// behind a lit gate; the centred frame crosses in vermilion as it passes.
+// No text. Static gate + static progress fill when s.reduced.
+priv fn loading_paint(mut c: ui.canvas.Ctx, p: Palette, s: State, w: f32, h: f32) {
+    let red = vermilion(p)
+    let intro = if s.reduced { 1.0 } else { ease_out_cubic(span(s.elapsed_ms.to_f32(), 0.0, 300.0)) }
+    if intro <= 0.0 { return }
+    ui.canvas.Ctx.set_alpha(mut c, intro)
+    let t_ms = if s.reduced { 0u64 } else { s.now_ms }
+    let tf = t_ms.to_f32()
+    let phase = tf / 3200.0 - std.f32.floor(tf / 3200.0)
+    let x0 = 22.0
+    let x1 = w - 22.0
+    let win_w = x1 - x0
+    let strip_top = 10.0
+    let strip_bot = 52.0
+    let cy = 31.0
+    let cx = w * 0.5
+
+    ui.canvas.Ctx.set_clip(mut c, ui.Rect.new(x0, 0.0, win_w, h))
+    let band = ui.Color.with_alpha(p.panel, if p.light { 0.88 } else { 0.70 })
+    ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(x0, strip_top), ui.canvas.Pt.new(x1, strip_top), ui.canvas.Pt.new(x1, strip_bot), band, 0u32)
+    ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(x0, strip_top), ui.canvas.Pt.new(x1, strip_bot), ui.canvas.Pt.new(x0, strip_bot), band, 0u32)
+    let rail = ui.canvas.StrokeStyle { width: 1.0, ink: p.line }
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, strip_top), ui.canvas.Pt.new(x1, strip_top), rail)
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, strip_bot), ui.canvas.Pt.new(x1, strip_bot), rail)
+
+    let pitch = 62.0
+    let hole_pitch = pitch * 0.25
+    let shift = std.f32.fract(phase * 4.0) * hole_pitch
+    let hole_ink = ui.Color.with_alpha(p.quiet, if p.light { 0.46 } else { 0.42 })
+    let hole_style = ui.canvas.StrokeStyle { width: 1.7, ink: hole_ink, caps: ui.CAP_ROUND }
+    for j in 0..15u64 {
+        let hx = x0 - 10.5 + j.to_f32() * hole_pitch - shift
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(hx, 14.6), ui.canvas.Pt.new(hx + 4.2, 14.6), hole_style)
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(hx, 47.4), ui.canvas.Pt.new(hx + 4.2, 47.4), hole_style)
+    }
+
+    let frame_w = 46.0
+    let frame_h = 24.0
+    let frame_y = cy - frame_h * 0.5
+    for kk in 0..4u64 {
+        let k = kk.to_f32() - 1.0
+        let fcx = cx + (k + phase - 1.0) * pitch
+        let fx = fcx - frame_w * 0.5
+        let dist = std.f32.abs(fcx - cx) / pitch
+        let f = std.f32.clamp(1.0 - dist, 0.0, 1.0)
+        let glow = smooth(f)
+        let base_edge = ui.Color.with_alpha(p.quiet, if p.light { 0.58 } else { 0.52 })
+        let edge = mix_ink(base_edge, red, glow)
+        let outline = ui.canvas.StrokeStyle {
+            width: 1.3 + 0.8 * glow,
+            ink: ui.Color.with_alpha(edge, 0.52 + 0.48 * glow),
+        }
+        round_rect(mut c, fx, frame_y, frame_w, frame_h, 5.0, outline)
+        let gx = fcx - 3.0
+        let glyph_base = ui.Color.with_alpha(p.quiet, 0.38)
+        let glyph = mix_ink(glyph_base, red, glow)
+        ui.canvas.Ctx.tri_solid(
+            mut c,
+            ui.canvas.Pt.new(gx, cy - 4.8), ui.canvas.Pt.new(gx + 8.4, cy), ui.canvas.Pt.new(gx, cy + 4.8),
+            ui.Color.with_alpha(glyph, 0.42 + 0.58 * glow), 0u32,
+        )
+    }
+    ui.canvas.Ctx.clear_clip(mut c)
+
+    let py = 62.0
+    let px0 = 34.0
+    let px1 = w - 34.0
+    let pspan = px1 - px0
+    let track = ui.canvas.StrokeStyle { width: 1.6, ink: p.line, caps: ui.CAP_ROUND }
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(px0, py), ui.canvas.Pt.new(px1, py), track)
+    let a = ui.canvas.Pt.new(px0, py)
+    if s.reduced {
+        let fill = ui.canvas.StrokeStyle { width: 2.0, ink: red, caps: ui.CAP_ROUND }
+        ui.canvas.Ctx.line(mut c, a, ui.canvas.Pt.new(px0 + pspan * 0.38, py), fill)
+    } else {
+        let u = tf / 1700.0 - std.f32.floor(tf / 1700.0)
+        let head = u * 1.36 - 0.18
+        let s1 = std.f32.clamp(head, 0.0, 1.0)
+        let s0 = std.f32.clamp(head - 0.30, 0.0, 1.0)
+        let fade = std.f32.sin(3.14159265 * u)
+        if s1 > s0 && fade > 0.01 {
+            let sweep = ui.canvas.StrokeStyle {
+                width: 2.1,
+                ink: ui.Color.with_alpha(red, fade),
+                s0, s1, tail_feather_px: 18.0, caps: ui.CAP_ROUND,
+            }
+            ui.canvas.Ctx.line(mut c, a, ui.canvas.Pt.new(px1, py), sweep)
+        }
+    }
+}
+
+priv fn loading_signal(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let w = 232.0
+    let h = 68.0
+    v.row("loading-signal", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 16.0) }) { mut v =>
+        v.canvas("film-gate", ui.Size { w, h }, |mut c, _| {
+            loading_paint(mut c, p, s, w, h)
+        })
+    }
+}

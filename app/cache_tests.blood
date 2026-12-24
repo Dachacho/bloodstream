@@ -15,6 +15,8 @@ test "clears only Posters and Torrents and recreates them" {
         let cache = make_cache(root)?
         std.sys.Fs.make_dir_all("$cache/Posters/nested")?
         std.sys.write_text("$cache/Posters/nested/poster.rgba", "poster")?
+        std.sys.Fs.make_dir_all("$cache/Backdrops")?
+        std.sys.write_text("$cache/Backdrops/film.rgba", "still")?
         std.sys.write_text("$cache/Torrents/torrent.bin", "torrent")?
         std.sys.write_text("$cache/Keep.txt", "keep")?
         std.sys.write_text("$root/Library/Caches/Outside.txt", "outside")?
@@ -23,6 +25,7 @@ test "clears only Posters and Torrents and recreates them" {
         assert std.sys.Fs.lstat("$cache/Posters")?.kind == .Dir
         assert std.sys.Fs.lstat("$cache/Torrents")?.kind == .Dir
         assert std.sys.Fs.list("$cache/Posters")?.is_empty()
+        assert std.sys.Fs.list("$cache/Backdrops")?.is_empty()
         assert std.sys.Fs.list("$cache/Torrents")?.is_empty()
         assert std.sys.Fs.exists("$cache/Keep.txt")?
         assert std.sys.Fs.read_text("$cache/Keep.txt")? == "keep"

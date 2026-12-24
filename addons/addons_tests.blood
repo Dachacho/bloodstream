@@ -45,6 +45,9 @@ test "manifest parsing reads resources, types, prefixes and catalog search" {
 }
 
 test "catalog metas normalize strings and filter unsupported types" {
+    let wide = test_json("{\"id\":\"tt2\",\"background\":\"https://a.example/b.jpg\",\"runtime\":\"120 min\",\"imdbRating\":\"7.5\"}")
+    let film = normalize_catalog_meta(wide, "movie", "tag") ?? Item {}
+    assert film.backdrop == "https://a.example/b.jpg" && film.runtime == "120 min" && film.rating == "7.5"
     let doc = test_json("{\"id\":\"tt1\",\"type\":\"movie\",\"name\":\"Film\",\"poster\":\"p\",\"description\":\"d\",\"releaseInfo\":\"1999-03-31\"}")
     let item = normalize_catalog_meta(doc, "movie", "tag") ?? Item {}
     assert item.key == "tag:movie:tt1"

@@ -181,3 +181,167 @@ test "run_cli reuses cache, ignores bad inputs, and prints sorted lines" {
         assert !cache_valid(cache_path(dir, u4))
     }
 }
+
+priv fn solid_image(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for _ in 0..h {
+        for _ in 0..w {
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn close_enough(a: f64, b: f64, eps: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+test "backdrop cache names are distinct from poster names and path-safe" {
+    let url = "https://example.com/backdrop.jpg"
+    let name = backdrop_cache_filename(url)
+    assert name.len() == 69
+    assert name.ends_with(".rgba")
+    assert std.enc.is_lower_hex(name[0..64])
+    assert name == backdrop_cache_filename(url)
+    assert is_cache_filename(name)
+    assert name != cache_filename(url)
+    assert backdrop_cache_path("/tmp/bg", url) == std.path.join("/tmp/bg", name)
+    assert backdrop_cache_filename("https://example.com/a.jpg") != backdrop_cache_filename("https://example.com/b.jpg")
+}
+
+test "backdrop crop keeps 2.8:1, upper-center stills and upper-third verticals" {
+    let wide = backdrop_crop_rect(1920, 1080)
+    assert wide.w == 1920 && wide.h == 685 && wide.x == 0
+    assert wide.y > 0 && wide.y + wide.h <= 1080
+    let wide_center = (wide.y.to_f64() + wide.h.to_f64() * 0.5) / 1080.0
+    assert wide_center < 0.5 && wide_center > 0.33
+
+    let ultra = backdrop_crop_rect(3840, 1080)
+    assert ultra.x == 408 && ultra.y == 0 && ultra.w == 3024 && ultra.h == 1080
+
+    let vertical = backdrop_crop_rect(1000, 1500)
+    assert vertical.x == 0 && vertical.w == 1000 && vertical.h == 357
+    assert vertical.y + vertical.h <= 1500
+    let vertical_center = (vertical.y.to_f64() + vertical.h.to_f64() * 0.5) / 1500.0
+    assert vertical_center > 0.3 && vertical_center < 0.36
+
+    let square = backdrop_crop_rect(1000, 1000)
+    assert square.x == 0 && square.w == 1000 && square.h == 357
+    assert square.y + square.h <= 1000
+    let none = backdrop_crop_rect(0, 100)
+    assert none.w == 0 && none.h == 0
+}
+
+test "backdrop scrim eases from charcoal through 75% and 6% to clear" {
+    assert close_enough(scrim_alpha_x(0.0), 0.94, 1e-9)
+    assert close_enough(scrim_alpha_x(0.3), 0.75, 1e-9)
+    assert close_enough(scrim_alpha_x(0.75), 0.06, 1e-9)
+    assert close_enough(scrim_alpha_x(1.0), 0.0, 1e-9)
+    assert scrim_alpha_x(-1.0) == 0.94
+    assert scrim_alpha_y(0.0) == 0.0
+    assert scrim_alpha_y(0.7) == 0.0
+    assert close_enough(scrim_alpha_y(1.0), 0.24, 1e-9)
+    assert scrim_alpha(0.0, 0.0) == scrim_alpha_x(0.0)
+
+    let prev = 1.0
+    for i in 0..101 {
+        let x = i.to_f64() / 100.0
+        let a = scrim_alpha_x(x)
+        assert a <= prev + 1e-12
+        prev = a
+    }
+    let prev_y = 0.0
+    for i in 0..101 {
+        let y = i.to_f64() / 100.0
+        let a = scrim_alpha_y(y)
+        assert a >= prev_y - 1e-12
+        prev_y = a
+    }
+}
+
+test "backdrop processing yields 1344x480 RGBA with vivid right and shaded bottom" {
+    let source = solid_image(280, 100, 200u8, 100u8, 50u8)
+    let png = image.png_encode(source) ?? Vec.new<u8>()
+    let frame = match process_backdrop(png) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    }
+    assert frame.len() == BACKDROP_RGBA_BYTES
+    // Left edge is near-opaque charcoal over the source.
+    assert frame[0] < 40 && frame[1] < 40 && frame[2] < 40 && frame[3] == 255
+    // Top-right is vivid and untouched by the horizontal scrim.
+    let tr = (BACKDROP_WIDTH.to_u64() - 1) * 4
+    assert frame[tr] >= 199 && frame[tr] <= 201
+    assert frame[tr + 1] >= 99 && frame[tr + 1] <= 101
+    assert frame[tr + 2] >= 49 && frame[tr + 2] <= 51
+    // Bottom-right gets the subtle extra control shade.
+    let br = (BACKDROP_HEIGHT.to_u64() - 1) * BACKDROP_WIDTH.to_u64() * 4 + tr
+    assert frame[br] < frame[tr] - 30
+    assert frame[br] > 120
+    // Invalid bytes are rejected.
+    assert (process_backdrop(b"not an image").is_err())
+}
+
+test "backdrop cache accepts exact frames and enforces its own 32MB budget" {
+    provide { std.sys.MemFs } {
+        let dir = "/backdrops"
+        std.sys.Fs.make_dir_all(dir)?
+        let url = "https://example.com/backdrop.jpg"
+        let path = backdrop_cache_path(dir, url)
+        assert !backdrop_cache_valid(path)
+        std.sys.Fs.write_atomic(path, Vec.filled(BACKDROP_RGBA_BYTES - 1, 1u8))?
+        assert !backdrop_cache_valid(path)
+        std.sys.Fs.write_atomic(path, Vec.filled(RGBA_BYTES, 1u8))?
+        assert !backdrop_cache_valid(path)
+
+        let stored = store_backdrop(dir, url, Vec.filled(BACKDROP_RGBA_BYTES, 7u8)) ?? ""
+        assert stored == backdrop_cache_filename(url)
+        assert backdrop_cache_valid(path)
+        assert store_backdrop(dir, "https://example.com/short.jpg", Vec.filled(4, 1u8)) == .None
+
+        let keep_name = backdrop_cache_filename("https://example.com/keep.jpg")
+        std.sys.Fs.write_atomic(std.path.join(dir, keep_name), Vec.filled(1, 2u8))?
+        let oversized = backdrop_cache_path(dir, "https://example.com/oversized.jpg")
+        std.sys.Fs.write_atomic(oversized, Vec.filled(MAX_BACKDROP_CACHE_BYTES + 1, 1u8))?
+        let _ = prune_backdrop_cache(dir)?
+        assert !backdrop_cache_valid(oversized)
+        let left = std.sys.Fs.list(dir)?
+        assert left.len() >= 1
+    }
+}
+
+test "backdrops CLI caps at five, reuses cache, skips bad inputs, and prints same line shape" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
+        let dir = "/backdrops"
+        std.sys.Fs.make_dir_all(dir)?
+        let u0 = "https://example.com/a.jpg"
+        let u3 = "https://example.com/d.jpg?size=large"
+        let u4 = "https://example.com/corrupt.jpg"
+        let u5 = "https://example.com/beyond-limit.jpg"
+        std.sys.Fs.write_atomic(backdrop_cache_path(dir, u0), Vec.filled(BACKDROP_RGBA_BYTES, 3u8))?
+        std.sys.Fs.write_atomic(backdrop_cache_path(dir, u3), Vec.filled(BACKDROP_RGBA_BYTES, 4u8))?
+        std.sys.Fs.write_atomic(backdrop_cache_path(dir, u4), Vec.filled(17u64, 5u8))?
+        std.sys.Fs.write_atomic(backdrop_cache_path(dir, u5), Vec.filled(BACKDROP_RGBA_BYTES, 6u8))?
+
+        let args: Vec<str> = [
+            dir.clone(),
+            u0.clone(),
+            "",
+            "http://example.com/insecure.jpg",
+            u3.clone(),
+            u4.clone(),
+            u5.clone(),
+            "not a url",
+        ]
+        run_backdrops_cli(args)?
+        let expected = "0 ${backdrop_cache_filename(u0)}\n3 ${backdrop_cache_filename(u3)}\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == expected
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert !backdrop_cache_valid(backdrop_cache_path(dir, u4))
+        assert backdrop_cache_valid(backdrop_cache_path(dir, u5))
+    }
+}

@@ -1,0 +1,170 @@
+namespace app
+
+// The text, scrim, and image have independent timing, all anchored to the
+// same change. Cached artwork can start immediately; late arrivals fade in.
+priv fn reveal(ms: u64, delay: u64, length: u64, reduced: bool) -> f32 {
+    if reduced || ms >= delay + length { return 1.0 }
+    if ms <= delay { return 0.0 }
+    let x = 1.0 - (ms - delay).to_f32() / length.to_f32()
+    1.0 - x*x*x
+}
+
+priv fn still(mut v: ui.View<Msg>, name: str, image: ui.ImageId, w: f32, h: f32, zoom: f32, opacity: f32) {
+    if image.raw == 0 || opacity <= 0.0 { return }
+    let width = std.num.max(w, h * 2.8) * zoom
+    // Center the crop in the clipped aperture independently of the type.
+    v.col(name, ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { opacity }) }) { mut v =>
+        v.image("still", ui.Size { w: width, h: width / 2.8 }, image)
+    }
+}
+
+priv fn metadata(item: Item, compact: bool) -> str {
+    let parts: Vec<str> = []
+    if !item.year.is_empty() { parts.push(short(item.year, 13)) }
+    if !compact && !item.runtime.is_empty() { parts.push(short(item.runtime, 12)) }
+    for i in 0..std.num.min(2u64, item.genres.len()) { parts.push(short(item.genres[i], 18)) }
+    std.text.join(parts, "    ·    ")
+}
+
+priv fn slide_controls(mut v: ui.View<Msg>, s: State, total: u64, inset: f32) {
+    let current = s.page.feature
+    let white = rgb(255,255,255)
+    let knob = v.style(ui.Style {
+        corners: .Circle, bg: .Some(ui.Color.srgb(11,12,14,0.56)),
+        hover_bg: .Some(ui.Color.srgb(11,12,14,0.88)), pressed_opacity: .Some(0.6),
+        border_w: 1.0, border: .Some(ui.Color.srgb(255,255,255,0.27)),
+    })
+    v.col("pager", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: inset, bottom: inset } }) { mut v =>
+        v.row("slides", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.row("strip", ui.Box { w: .Hug, gap: 2.0, align: .Center, pad: ui.Insets { right: 7.0 } }) { mut v =>
+                for i in 0..total {
+                    let active = i == current
+                    let amount = v.spring("stripe$i", if active { 1.0 } else { 0.0 }, ui.motion.GLIDE)
+                    let mark = v.style(ui.Style {
+                        radius: 2.0, bg: .Some(if active { white } else { ui.Color.srgb(255,255,255,0.48) }),
+                        inherit_hover: true, hover_bg: .Some(white),
+                    })
+                    v.col_ix(i, ui.Box { w: .Hug, h: .Fixed(33.0), justify: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+                        v.on_click(.Feature(i))
+                        v.rect("bar", ui.Box { w: .Fixed(10.0 + amount*20.0), h: .Fixed(3.0), style: mark })
+                    }
+                }
+            }
+            for i in 0..2u64 {
+                let to = if i == 0 { (current + total - 1) % total } else { (current + 1) % total }
+                v.row_ix(i, ui.Box { style: knob, w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Feature(to))
+                    symbol(mut v, if i == 0 { "chevron.left" } else { "chevron.right" }, 14.0, white)
+                }
+            }
+        }
+    }
+}
+
+priv fn hero_actions(mut v: ui.View<Msg>, s: State, k: u64, alpha: f32) {
+    let white = rgb(253,252,249)
+    let saved = s.cards[k].saved
+    let actions = v.style(ui.Style { opacity: alpha })
+    let main = v.style(ui.Style {
+        radius: 8.0, bg: .Some(white), hover_bg: .Some(rgb(229,226,222)), pressed_opacity: .Some(0.76),
+    })
+    let heart = v.style(ui.Style {
+        radius: 8.0, bg: .Some(ui.Color.srgb(255,255,255,0.14)),
+        hover_bg: .Some(ui.Color.srgb(255,255,255,0.28)), pressed_opacity: .Some(0.65)
+    })
+    v.row("actions", ui.Box { style: actions, w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        v.row("watch", ui.Box { style: main, w: .Hug, h: .Fixed(40.0), gap: 7.0, pad: ui.Insets.xy(16.0, 0.0), align: .Center }) { mut v =>
+            v.on_click(.Select(k))
+            let series = s.page.items[s.page.offset+k].r#type == "series"
+            symbol(mut v, if series { "list.bullet" } else { "play.fill" }, 13.0, rgb(16,16,17))
+            label(mut v, "label", if series { "Episodes" } else { "View streams" }, 14.0, ui.FACE_SEMIBOLD, rgb(16,16,17))
+        }
+        v.row("save", ui.Box { style: heart, w: .Fixed(42.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.Save(k))
+            symbol(mut v, if saved { "heart.fill" } else { "heart" }, 18.0, if saved { rgb(255,82,68) } else { white })
+        }
+    }
+}
+
+priv fn hero_type(mut v: ui.View<Msg>, s: State, item: Item, k: u64, width: f32, height: f32, inset: f32) {
+    let detail = details(s.page.route)
+    let time = s.now_ms - s.stage.since
+    let intro = reveal(time, 0, 450, s.reduced)
+    let info = reveal(time, 90, 440, s.reduced)
+    let action = reveal(time, 160, 450, s.reduced)
+    let white = rgb(255,254,250)
+    let dim = rgb(234,232,229)
+    let tight = width < 750.0
+    let area = std.num.min(width * (if detail { 0.66 } else { 0.54 }), 660.0)
+    let title = std.text.ascii_upper_str(short(item.title, 90))
+    let max_size: f32 = if tight { 42.0 } else if detail { 56.0 } else { 68.0 }
+    let natural = std.num.max(1.0, v.measure_text(title, face(max_size, s.display_face)))
+    let size = std.num.clamp(max_size * area / natural, if tight { 23.0 } else { 30.0 }, max_size)
+    let role = if detail { if s.page.route == "episodes" { "SERIES" } else if item.r#type == "series" { "EPISODE" } else { "MOVIE" } } else { "SPOTLIGHT" }
+    let layer = v.style(ui.Style { opacity: intro })
+    let text = v.style(ui.Style { color: .Some(white), font: face(size, s.display_face), clip_children: true })
+    let sub = v.style(ui.Style { opacity: info })
+    let description = v.style(ui.Style { color: .Some(dim), font: face(14.0, ui.FACE_REGULAR), clip_children: true, opacity: info })
+    let bar = v.style(ui.Style { bg: .Some(rgb(255,76,62)), radius: 1.5 })
+    v.col("copy", ui.Box { h: .Fill, w: .Fixed(area + inset), justify: .Center, style: layer,
+        pad: ui.Insets { left: inset, top: 8.0*(1.0 - intro) } }) { mut v =>
+        v.row("role", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            v.rect("line", ui.Box { style: bar, w: .Fixed(26.0*intro), h: .Fixed(3.0) })
+            label(mut v, "type", role, 11.0, ui.FACE_BOLD, white)
+        }
+        v.spacer("lead", .Hug, .Fixed(7.0))
+        v.text_box("title", title, .Fill, .Fixed(size*1.29), text)
+        let _ = v.slide_text(0.0, (1.0-intro)*size*0.55, 3.0*(1.0-intro))
+        v.row("metadata", ui.Box { style: sub, align: .Center, gap: 7.0 }) { mut v =>
+            if !item.rating.is_empty() && item.rating.len() < 5 {
+                symbol(mut v, "star.fill", 11.5, rgb(255,204,106))
+                label(mut v, "rating", item.rating, 13.0, ui.FACE_BOLD, white)
+                v.spacer("air", .Fixed(4.0), .Hug)
+            }
+            let meta = v.style(ui.Style { color: .Some(white), font: face(13.0, ui.FACE_MEDIUM) })
+            v.text_box("details", metadata(item, tight), .Fill, .Fixed(18.0), meta)
+        }
+        if !item.description.is_empty() {
+            v.spacer("space", .Hug, .Fixed(13.0))
+            let more = if detail { 228u64 } else if tight { 96u64 } else { 154u64 }
+            let line = if detail { 62.0 } else if tight { 38.0 } else { 59.0 }
+            v.text_box("description", excerpt(item.description, more), .Fixed(std.num.min(area, 470.0)), .Fixed(line), description)
+        }
+        if !detail && k < s.cards.len() {
+            v.spacer("space2", .Hug, .Fixed(if tight { 14.0 } else { 22.0 }))
+            hero_actions(mut v, s, k, action)
+        }
+    }
+}
+
+priv fn spotlight(mut v: ui.View<Msg>, s: State, width: f32) {
+    let total = s.stage.slides.len()
+    if s.page.feature >= total { return }
+    let detail = details(s.page.route)
+    let slide = s.stage.slides[s.page.feature]
+    let height = if detail { std.num.clamp(width / 3.65, 210.0, 314.0) }
+        else { std.num.clamp(width / 3.05, 226.0, 390.0) }
+    let inset: f32 = if width < 750.0 { 20.0 } else { 32.0 }
+    let cover = v.style(ui.Style { radius: 14.0, clip_children: true, bg: .Some(rgb(21,22,25)) })
+    let age = s.now_ms - std.num.max(slide.arrived, s.stage.since)
+    let blend = reveal(age, 0, 550, s.reduced)
+    let zoom = 1.0 + 0.045 * (1.0 - reveal(age, 0, 1400, s.reduced))
+    v.stack("spotlight", ui.Box { w: .Fixed(width), h: .Fixed(height), style: cover }) { mut v =>
+        if s.stage.previous < total && s.stage.previous != s.page.feature && blend < 1.0 {
+            still(mut v, "past", s.stage.slides[s.stage.previous].image, width, height, 1.0, 1.0)
+        }
+        still(mut v, "present", slide.image, width, height, zoom, blend)
+        if detail { hero_type(mut v, s, s.page.selected, 0, width, height, inset) }
+        else {
+            hero_type(mut v, s, s.page.items[s.page.offset + slide.index], slide.index, width, height, inset)
+            if total > 1 { slide_controls(mut v, s, total, inset) }
+        }
+    }
+}
+
+test "title motion respects delays and the reduced motion setting" {
+    assert reveal(40, 60, 220, false) == 0.0
+    assert reveal(280, 60, 220, false) == 1.0
+    assert reveal(0, 60, 220, true) == 1.0
+    assert reveal(125, 0, 250, false) > 0.5
+}

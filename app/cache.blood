@@ -9,7 +9,7 @@ pub fn clear_cache(cache: str) -> bool needs { std.sys.Fs } {
     if !valid_cache_path(cache) { return false }
     if !real_directory_chain(cache) { return false }
     let ok = true
-    for name in ["Posters", "Torrents"] {
+    for name in ["Posters", "Torrents", "Backdrops"] {
         if !clear_one("$cache/$name") { ok = false }
     }
     return ok

@@ -1,0 +1,346 @@
+namespace app
+
+// Poster gallery laid out as an open, backplate-free wall of 2:3 covers.
+// Columns are chosen so covers stay close to 175 pt wide: 5 across at
+// 940 pt and 6 across at 1130 pt, with 16 pt gutters.
+
+priv const GALLERY_GAP: f32 = 16.0
+priv const GALLERY_STEP: f32 = 206.0
+// Matches the gap of the enclosing vertical scroll, so placeholder rows line up.
+priv const GALLERY_ROW_GAP: f32 = 18.0
+priv const POSTER_RATIO: f32 = 1.5
+priv const STAGE_HEAD: f32 = 9.0
+priv const STAGE_FOOT: f32 = 5.0
+priv const TITLE_GAP: f32 = 1.0
+priv const TITLE_H: f32 = 34.0
+priv const META_H: f32 = 28.0
+priv const HIT: f32 = 28.0
+priv const HOVER_SCALE: f32 = 0.032
+priv const HOVER_LIFT: f32 = 4.0
+priv const REVEAL_MS: u64 = 560
+priv const STAGGER_COL_MS: u64 = 42
+priv const STAGGER_ROW_MS: u64 = 26
+priv const STAGGER_CAP_MS: u64 = 300
+priv const RISE_PX: f32 = 12.0
+priv const ART_GRACE_MS: u64 = 2600
+priv const SHIMMER_MS: u64 = 1600
+priv const PULSE_MS: u64 = 1500
+
+priv const LIFT_SPRING: ui.motion.Token = ui.motion.Token {
+    enter: ui.motion.Spring { duration: 0.34, bounce: 0.24 },
+    exit: ui.motion.Spring { duration: 0.22, bounce: 0.0 },
+}
+
+priv fn gallery_cols(available: f32) -> u64 {
+    let a: f32 = if std.f32.is_finite(available) && available > 0.0 { available } else { 0.0 }
+    let q: f32 = (a + GALLERY_GAP) / GALLERY_STEP
+    let n: u64 = q.to_u64()
+    let cols: u64 = if q > n.to_f32() { n + 1u64 } else { n }
+    std.num.clamp(cols, 1u64, 12u64)
+}
+
+priv fn gallery_width(available: f32, cols: u64) -> f32 {
+    let a: f32 = if std.f32.is_finite(available) && available > 0.0 { available } else { 0.0 }
+    let c: u64 = std.num.max(cols, 1u64)
+    let w: f32 = (a - GALLERY_GAP * (c - 1u64).to_f32()) / c.to_f32()
+    if w > 0.0 { w } else { 0.0 }
+}
+
+priv fn gallery_cell_h(w: f32) -> f32 {
+    w * POSTER_RATIO + STAGE_HEAD + STAGE_FOOT + TITLE_GAP + TITLE_H + META_H
+}
+
+priv fn gallery_delay_ms(i: u64, cols: u64) -> u64 {
+    let c: u64 = std.num.max(cols, 1u64)
+    let raw: u64 = (i % c) * STAGGER_COL_MS + (i / c) * STAGGER_ROW_MS
+    std.num.min(raw, STAGGER_CAP_MS)
+}
+
+priv fn gallery_ease(t: f32) -> f32 {
+    let x: f32 = ui.clamp01(t)
+    let u: f32 = 1.0 - x
+    1.0 - u * u * u
+}
+
+priv fn gallery_progress(elapsed: u64, start: u64, duration: u64) -> f32 {
+    if elapsed <= start { return 0.0 }
+    if duration == 0u64 { return 1.0 }
+    gallery_ease((elapsed - start).to_f32() / duration.to_f32())
+}
+
+priv fn gallery_wave(elapsed: u64, phase: u64, period: u64) -> f32 {
+    if period == 0u64 { return 0.0 }
+    let x: f32 = ((elapsed + phase) % period).to_f32() / period.to_f32()
+    let tri: f32 = if x < 0.5 { x * 2.0 } else { (1.0 - x) * 2.0 }
+    tri * tri * (3.0 - 2.0 * tri)
+}
+
+priv fn gallery_remote(item: Item) -> bool {
+    item.poster.starts_with("https://") && item.poster.len() < 2048
+}
+
+priv fn gallery_title_chars(w: f32) -> u64 {
+    let edge: f32 = if w > 2.0 { w - 2.0 } else { w }
+    std.num.max(16u64, (edge / 8.0).to_u64() * 2u64)
+}
+
+priv fn gallery_caption_chars(width: f32) -> u64 {
+    let edge: f32 = if width > 4.0 { width - 4.0 } else { width }
+    std.num.max(6u64, (edge / 6.1).to_u64())
+}
+
+priv fn gallery_caption(item: Item, card: Card) -> str {
+    let c: str = card.caption.trim()
+    if c == "Watched" || c.starts_with("Resume") { return c.clone() }
+    let y: str = item.year.trim()
+    let year: str = if !y.is_empty() { y } else if !c.is_empty() { c.clone() } else { "" }
+    let genre: str = ""
+    let found: bool = false
+    for g in item.genres {
+        if !found && !g.trim().is_empty() {
+            genre = g.trim().clone()
+            found = true
+        }
+    }
+    if year.is_empty() && genre.is_empty() { return "" }
+    if year.is_empty() { return genre }
+    if genre.is_empty() { return year }
+    "$year  ·  $genre"
+}
+
+priv fn gallery_skeleton_cell(mut v: ui.View<Msg>, p: Palette, s: State, i: u64, cols: u64, w: f32) {
+    let h: f32 = w * POSTER_RATIO
+    let slot_h: f32 = h + STAGE_HEAD + STAGE_FOOT
+    let cell_h: f32 = gallery_cell_h(w)
+    let c: u64 = std.num.max(cols, 1u64)
+    let phase: u64 = (i % c) * 110u64 + (i / c) * 85u64
+    let wave: f32 = if s.reduced { 0.0 } else { gallery_wave(s.elapsed_ms, phase, PULSE_MS) }
+    let tile_a: f32 = 0.82 + 0.14 * wave
+    let bar_a: f32 = 0.62 + 0.24 * wave
+    let base_c: ui.Color = if p.light { ui.Color.mix_srgb(p.panel, p.quiet, 0.10) } else { p.panel }
+    let hi: ui.Color = if p.light { ui.Color.mix_srgb(p.panel, p.quiet, 0.22) } else { ui.Color.mix_srgb(p.panel, p.hover, 0.55) }
+    v.stack_at("card", i, ui.Box { w: .Fixed(w), h: .Fixed(cell_h) }) { mut v =>
+        v.col("sheet", ui.Box { w: .Fixed(w), h: .Fixed(cell_h), gap: 0.0 }) { mut v =>
+            v.stack("stage", ui.Box { w: .Fixed(w), h: .Fixed(slot_h), align: .Center, pad: ui.Insets { left: 0.0, top: STAGE_HEAD, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let tile_style = v.style(ui.Style {
+                    radius: 7.0,
+                    clip_children: true,
+                    bg: .Some(base_c),
+                    gradient: .Some(ui.Gradient { from: base_c, to: hi, vertical: true }),
+                    opacity: tile_a,
+                })
+                v.stack("tile", ui.Box { w: .Fixed(w), h: .Fixed(h), style: tile_style }) { mut v =>
+                    if !s.reduced {
+                        let bw: f32 = w * 0.44
+                        let off: u64 = (i % c) * 140u64 + (i / c) * 95u64
+                        let head: f32 = ((s.elapsed_ms + off) % SHIMMER_MS).to_f32() / SHIMMER_MS.to_f32()
+                        let x: f32 = head * (w - bw)
+                        let edge: f32 = std.num.min<f32>(1.0, std.num.min<f32>(head * 5.0, (1.0 - head) * 5.0))
+                        let sheen: ui.Color = ui.Color.with_alpha(rgb(255, 255, 255), (if p.light { 0.50 } else { 0.065 }) * edge)
+                        let up = v.style(ui.Style {
+                            gradient: .Some(ui.Gradient { from: ui.Color.clear(), to: sheen, vertical: false }),
+                        })
+                        let down = v.style(ui.Style {
+                            gradient: .Some(ui.Gradient { from: sheen, to: ui.Color.clear(), vertical: false }),
+                        })
+                        v.stack("beam", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.row("glint", ui.Box { w: .Fixed(bw), h: .Fixed(h), gap: 0.0 }) { mut v =>
+                                v.rect("up", ui.Box { w: .Fixed(bw * 0.5), h: .Fill, style: up })
+                                v.rect("down", ui.Box { w: .Fixed(bw * 0.5), h: .Fill, style: down })
+                            }
+                        }
+                    }
+                }
+            }
+            v.spacer("tg", .Fill, .Fixed(TITLE_GAP))
+            v.col("lines", ui.Box { w: .Fixed(w), h: .Fixed(TITLE_H), gap: 7.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let l1 = v.style(ui.Style {
+                    radius: 4.5,
+                    bg: .Some(base_c),
+                    gradient: .Some(ui.Gradient { from: base_c, to: hi, vertical: false }),
+                    opacity: bar_a,
+                })
+                let l2 = v.style(ui.Style {
+                    radius: 4.5,
+                    bg: .Some(base_c),
+                    gradient: .Some(ui.Gradient { from: base_c, to: hi, vertical: false }),
+                    opacity: bar_a * 0.82,
+                })
+                v.rect("l1", ui.Box { w: .Fixed(w * 0.72), h: .Fixed(9.0), style: l1 })
+                v.rect("l2", ui.Box { w: .Fixed(w * 0.44), h: .Fixed(9.0), style: l2 })
+            }
+            v.col("meta", ui.Box { w: .Fixed(w), h: .Fixed(META_H), justify: .Center }) { mut v =>
+                let m1 = v.style(ui.Style {
+                    radius: 3.5,
+                    bg: .Some(base_c),
+                    gradient: .Some(ui.Gradient { from: base_c, to: hi, vertical: false }),
+                    opacity: bar_a * 0.72,
+                })
+                v.rect("m1", ui.Box { w: .Fixed(w * 0.36), h: .Fixed(7.0), style: m1 })
+            }
+        }
+    }
+}
+
+priv fn gallery_cover(mut v: ui.View<Msg>, p: Palette, s: State, item: Item, card: Card, i: u64, cols: u64, w: f32, h: f32, slot_h: f32, target: f32, appear: f32) {
+    let lift: f32 = if s.reduced { target } else { v.spring("lift", target, LIFT_SPRING) }
+    let scale: f32 = 1.0 + HOVER_SCALE * lift
+    let cw: f32 = w * scale
+    let ch: f32 = h * scale
+    let top: f32 = std.num.max(0.0, STAGE_HEAD - HOVER_LIFT * lift - (ch - h) * 0.5)
+    let rim_a: f32 = (if p.light { 0.10 } else { 0.22 }) * lift
+    let shadow_a: f32 = (if p.light { 0.10 } else { 0.30 }) * (0.30 + 0.70 * lift)
+    let cover_style = v.style(ui.Style {
+        radius: 7.0,
+        clip_children: true,
+        border_w: 1.0,
+        border: .Some(ui.Color.with_alpha(p.ink, rim_a)),
+        bg: .Some(p.panel),
+        hover_opacity: .Some(1.0),
+        pressed_opacity: .Some(0.78),
+        pressed_border: .Some(ui.Color.with_alpha(p.accent, 0.45)),
+        shadow_blur: 3.0 + 22.0 * lift,
+        shadow_dy: 2.0 + 11.0 * lift,
+        shadow_alpha: shadow_a,
+    })
+    // Interior covers scale around their center; edge columns grow inward so the
+    // enclosing scroll never clips a lifted cover at either horizontal edge.
+    let col: u64 = i % std.num.max(cols, 1u64)
+    let lane: ui.Justify = if col == 0u64 { .Start }
+        else if cols > 1u64 && col == cols - 1u64 { .End }
+        else { .Center }
+    v.row("stage", ui.Box { w: .Fixed(w), h: .Fixed(slot_h), justify: lane, align: .Start, gap: 0.0, pad: ui.Insets { left: 0.0, top: top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.stack("cover", ui.Box { w: .Fixed(cw), h: .Fixed(ch), style: cover_style }) { mut v =>
+            v.on_click(.Select(i))
+            if card.image.raw != 0 {
+                let zoom: f32 = 0.955 + 0.045 * appear
+                let aw: f32 = cw * zoom
+                let ah: f32 = ch * zoom
+                v.row("art", ui.Box { w: .Fixed(cw), h: .Fixed(ch), justify: .Center, align: .Center, gap: 0.0 }) { mut v =>
+                    v.image("poster", ui.Size { w: aw, h: ah }, card.image)
+                }
+            } else {
+                let top_c: ui.Color = p.panel
+                let low_c: ui.Color = if p.light { ui.Color.mix_srgb(p.panel, p.quiet, 0.16) } else { ui.Color.mix_srgb(p.panel, p.hover, 0.55) }
+                let fallback_style = v.style(ui.Style {
+                    bg: .Some(top_c),
+                    gradient: .Some(ui.Gradient { from: top_c, to: low_c, vertical: true }),
+                })
+                v.col("fallback", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: fallback_style }) { mut v =>
+                    symbol(mut v, if item.source.is_empty() { "film" } else { "play.circle.fill" }, 28.0, ui.Color.with_alpha(p.quiet, 0.55))
+                }
+            }
+            if card.percent > 0u64 && card.percent < 100u64 {
+                v.col("progress", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                    let pct: f32 = card.percent.to_f32() / 100.0
+                    let track_style = v.style(ui.Style { bg: .Some(p.line) })
+                    v.row("track", ui.Box { w: .Fill, h: .Fixed(3.0), gap: 0.0, style: track_style }) { mut v =>
+                        let fill_style = v.style(ui.Style { bg: .Some(p.accent) })
+                        v.rect("fill", ui.Box { w: .Fixed(cw * pct), h: .Fixed(3.0), style: fill_style })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn gallery_card(mut v: ui.View<Msg>, p: Palette, s: State, item: Item, card: Card, i: u64, cols: u64, w: f32, removable: bool) {
+    let h: f32 = w * POSTER_RATIO
+    let slot_h: f32 = h + STAGE_HEAD + STAGE_FOOT
+    let cell_h: f32 = gallery_cell_h(w)
+    let delay: u64 = gallery_delay_ms(i, cols)
+    let remote: bool = gallery_remote(item)
+    let awaiting: bool = card.image.raw == 0 && remote
+    // Art arriving within the grace window anchors the reveal; later art simply
+    // fills in a card that already arrived as a placeholder, so nothing flickers.
+    let late: bool = card.arrived_ms > ART_GRACE_MS + delay
+    let origin: u64 = if late { 0u64 } else if awaiting && card.arrived_ms == 0 { ART_GRACE_MS } else { card.arrived_ms }
+    let start: u64 = origin + delay
+    if !s.reduced && awaiting && s.elapsed_ms < start {
+        gallery_skeleton_cell(mut v, p, s, i, cols, w)
+        return
+    }
+    let appear: f32 = if s.reduced { 1.0 } else { gallery_progress(s.elapsed_ms, start, REVEAL_MS) }
+    let rise: f32 = (1.0 - appear) * RISE_PX
+    let card_id: ui.Id = v.id_at("card", i)
+    let hot: bool = v.hover_within(card_id)
+    let target: f32 = if hot { 1.0 } else { 0.0 }
+    let sheet_style = v.style(ui.Style { opacity: appear })
+    v.stack_at("card", i, ui.Box { w: .Fixed(w), h: .Fixed(cell_h), pad: ui.Insets { left: 0.0, top: rise, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("sheet", ui.Box { w: .Fixed(w), h: .Fixed(cell_h), gap: 0.0, style: sheet_style }) { mut v =>
+            gallery_cover(mut v, p, s, item, card, i, cols, w, h, slot_h, target, appear)
+            v.spacer("tg", .Fill, .Fixed(TITLE_GAP))
+            let title_style = v.style(ui.Style {
+                font: face(13.5, ui.FACE_SEMIBOLD),
+                color: .Some(p.ink),
+                clip_children: true,
+            })
+            v.text_box("name", short(item.title, gallery_title_chars(w)), .Fill, .Fixed(TITLE_H), title_style)
+            v.on_click(.Select(i))
+            let caption: str = gallery_caption(item, card)
+            let buttons: u64 = if removable { 2u64 } else { 1u64 }
+            let cap_w: f32 = std.num.max(24.0, w - HIT * buttons.to_f32())
+            let meta_style = v.style(ui.Style {
+                font: face(11.5, ui.FACE_MEDIUM),
+                color: .Some(p.quiet),
+                clip_children: true,
+            })
+            let hit_style = v.style(ui.Style {
+                radius: 8.0,
+                bg: .Some(ui.Color.clear()),
+                hover_bg: .Some(ui.Color.with_alpha(p.hover, if p.light { 0.85 } else { 0.90 })),
+                pressed_bg: .Some(ui.Color.with_alpha(p.accent, 0.18)),
+                pressed_opacity: .Some(0.72),
+            })
+            v.row("meta", ui.Box { w: .Fixed(w), h: .Fixed(META_H), align: .Center, gap: 0.0 }) { mut v =>
+                if !caption.is_empty() {
+                    v.text_box("caption", short(caption, gallery_caption_chars(cap_w)), .Fixed(cap_w), .Fixed(18.0), meta_style)
+                    v.on_click(.Select(i))
+                } else {
+                    v.spacer("grow", .Fill, .Fixed(1.0))
+                }
+                if removable {
+                    v.col("remove", ui.Box { w: .Fixed(HIT), h: .Fixed(HIT), align: .Center, justify: .Center, style: hit_style }) { mut v =>
+                        v.on_click(.Remove(i))
+                        symbol(mut v, "trash", 14.0, p.quiet)
+                    }
+                }
+                v.col("save", ui.Box { w: .Fixed(HIT), h: .Fixed(HIT), align: .Center, justify: .Center, style: hit_style }) { mut v =>
+                    v.on_click(.Save(i))
+                    symbol(mut v, if card.saved { "heart.fill" } else { "heart" }, 14.5, if card.saved { p.accent } else { p.quiet })
+                }
+            }
+        }
+    }
+}
+
+priv fn gallery(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
+    if s.cards.is_empty() { return }
+    let cols: u64 = gallery_cols(available)
+    let w: f32 = gallery_width(available, cols)
+    let lines: u64 = (s.cards.len() + cols - 1u64) / cols
+    for line in 0..lines {
+        v.row_ix(line, ui.Box { gap: GALLERY_GAP, align: .Start }) { mut v =>
+            for i in (line * cols)..std.num.min(s.cards.len(), (line + 1u64) * cols) {
+                let item = s.page.items[i + s.page.offset]
+                gallery_card(mut v, p, s, item, s.cards[i], i, cols, w, s.page.route == "history")
+            }
+        }
+    }
+}
+
+priv fn gallery_loading(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
+    let cols: u64 = gallery_cols(available)
+    let w: f32 = gallery_width(available, cols)
+    let cell_h: f32 = gallery_cell_h(w)
+    let fit: f32 = (v.height() + GALLERY_ROW_GAP) / (cell_h + GALLERY_ROW_GAP)
+    let need: u64 = fit.to_u64() + 1u64
+    let lines: u64 = std.num.clamp(need, 2u64, 4u64)
+    for line in 0..lines {
+        v.row_ix(line, ui.Box { gap: GALLERY_GAP, align: .Start }) { mut v =>
+            for i in (line * cols)..((line + 1u64) * cols) {
+                gallery_skeleton_cell(mut v, p, s, i, cols, w)
+            }
+        }
+    }
+}

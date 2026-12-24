@@ -8,6 +8,8 @@ priv struct Palette {
     ink: ui.Color
     quiet: ui.Color
     accent: ui.Color
+    line: ui.Color
+    light: bool
 }
 
 priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
@@ -15,13 +17,15 @@ priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
 priv fn colors(light: bool) -> Palette {
     if light {
         Palette {
-            bg: rgb(250,250,252), side: rgb(239,239,243), panel: rgb(229,230,235),
-            hover: rgb(217,218,225), ink: rgb(18,19,25), quiet: rgb(87,90,104), accent: rgb(202,35,59),
+            bg: rgb(250,249,246), side: rgb(244,243,239), panel: rgb(234,233,229),
+            hover: rgb(224,222,217), ink: rgb(24,23,23), quiet: rgb(93,91,89),
+            accent: rgb(205,44,35), line: rgb(221,219,215), light,
         }
     } else {
         Palette {
-            bg: rgb(15,16,21), side: rgb(22,23,30), panel: rgb(33,35,44),
-            hover: rgb(46,48,59), ink: rgb(245,246,250), quiet: rgb(164,168,185), accent: rgb(255,89,107),
+            bg: rgb(13,14,16), side: rgb(18,19,22), panel: rgb(30,31,35),
+            hover: rgb(42,43,48), ink: rgb(249,248,244), quiet: rgb(164,165,172),
+            accent: rgb(255,77,65), line: rgb(42,43,47), light,
         }
     }
 }
@@ -37,10 +41,10 @@ priv fn label(mut v: ui.View<Msg>, key: str, value: str, size: f32, weight: u8, 
 
 priv fn button(mut v: ui.View<Msg>, p: Palette, key: str, value: str, primary: bool, move msg: Msg) {
     let style = v.style(ui.Style {
-        radius: 9.0, pad: ui.Insets.xy(15.0, 9.0),
-        bg: .Some(if primary { rgb(221,49,72) } else { p.panel }),
-        hover_bg: .Some(if primary { rgb(241,63,84) } else { p.hover }),
-        color: .Some(if primary { rgb(255,255,255) } else { p.ink }),
+        radius: 8.0, pad: ui.Insets.xy(16.0, 10.0),
+        bg: .Some(if primary { rgb(219,52,40) } else { p.panel }),
+        hover_bg: .Some(if primary { rgb(239,67,54) } else { p.hover }),
+        pressed_opacity: .Some(0.72), color: .Some(if primary { rgb(255,255,255) } else { p.ink }),
         font: face(13.0, ui.FACE_SEMIBOLD),
     })
     v.button_styled(key, value, style, move msg)
@@ -51,37 +55,48 @@ priv fn symbol(mut v: ui.View<Msg>, icon: str, size: f32, color: ui.Color) {
 }
 
 priv fn nav(mut v: ui.View<Msg>, p: Palette, route: str, icon: str, value: str, active: bool) {
-    let bg = v.style(ui.Style {
-        bg: .Some(if active { p.hover } else { p.side }), hover_bg: .Some(p.panel), radius: 9.0,
+    let hot = v.hover_within(v.scope_id().child(route))
+    let x = v.spring("inset-$route", if hot && !active { 3.0 } else { 0.0 }, ui.motion.SWIFT)
+    let style = v.style(ui.Style {
+        bg: .Some(if active { p.hover } else { p.side }), hover_bg: .Some(if active { p.hover } else { p.panel }),
+        radius: 8.0, pressed_opacity: .Some(0.68), animate: true,
     })
-    v.row(route, ui.Box { style: bg, align: .Center, gap: 10.0, pad: ui.Insets.xy(11.0, 10.0) }) { mut v =>
+    v.row(route, ui.Box { style, h: .Fixed(40.0), gap: 11.0, align: .Center, pad: ui.Insets { left: 12.0 + x } }) { mut v =>
         v.on_click(.Navigate(route.clone()))
-        symbol(mut v, icon, 16.0, if active { p.accent } else { p.quiet })
-        label(mut v, "name", value, 14.0, ui.FACE_MEDIUM, if active { p.ink } else { p.quiet })
+        symbol(mut v, icon, 16.0, if active { p.accent } else if hot { p.ink } else { p.quiet })
+        label(mut v, "name", value, 14.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },
+            if active || hot { p.ink } else { p.quiet })
     }
 }
 
-priv fn rail(mut v: ui.View<Msg>, p: Palette, s: State) {
+priv fn rail(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
     let style = v.style(ui.Style { bg: .Some(p.side) })
     let route = if s.back.is_empty() { s.page.route.clone() } else { s.back[0].route.clone() }
-    v.col("rail", ui.Box { w: .Fixed(202.0), h: .Fill, gap: 4.0, style, pad: ui.Insets.xy(14.0, 20.0) }) { mut v =>
-        v.row("brand", ui.Box { align: .Center, gap: 7.0, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
-            symbol(mut v, "play.circle.fill", 27.0, p.accent)
-            label(mut v, "brand", "Bloodstream", 19.0, ui.FACE_BOLD, p.ink)
+    let compact = v.height() < 650.0
+    v.col("rail", ui.Box { w: .Fixed(width), h: .Fill, style, gap: 3.0, pad: ui.Insets.xy(14.0, 16.0) }) { mut v =>
+        v.row("brand", ui.Box { h: .Fixed(43.0), align: .Center, gap: 7.0, pad: ui.Insets { left: 5.0 } }) { mut v =>
+            v.on_click(.Navigate("movie"))
+            signal_mark(mut v, p, s)
+            label(mut v, "brand", "Bloodstream", 18.0, ui.FACE_BOLD, p.ink)
         }
-        v.spacer("space", .Fill, .Fixed(15.0))
+        v.spacer("lead", .Fill, .Fixed(if compact { 9.0 } else { 29.0 }))
+        label(mut v, "discover", "    BROWSE", 10.5, ui.FACE_BOLD, p.quiet)
+        v.spacer("space", .Fill, .Fixed(4.0))
         nav(mut v, p, "movie", "film", "Movies", route == "movie")
         nav(mut v, p, "series", "tv", "Series", route == "series")
-        v.spacer("gap", .Fill, .Fixed(15.0))
-        label(mut v, "library", "   LIBRARY", 11.0, ui.FACE_BOLD, p.quiet)
+        v.spacer("break", .Fill, .Fixed(if compact { 12.0 } else { 25.0 }))
+        label(mut v, "library", "    LIBRARY", 10.5, ui.FACE_BOLD, p.quiet)
+        v.spacer("space2", .Fill, .Fixed(4.0))
         nav(mut v, p, "continue", "play.circle", "Continue", route == "continue")
         nav(mut v, p, "favorites", "heart", "Favorites", route == "favorites")
-        nav(mut v, p, "history", "clock", "History", route == "history")
+        nav(mut v, p, "history", "clock.arrow.circlepath", "History", route == "history")
         nav(mut v, p, "calendar", "calendar", "Calendar", route == "calendar")
         v.spacer("fill", .Fill, .Fill)
         nav(mut v, p, "addons", "puzzlepiece.extension", "Add-ons", route == "addons")
         nav(mut v, p, "settings", "gearshape", "Settings", route == "settings")
     }
+    let edge = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
 }
 
 priv fn heading(route: str) -> str {
@@ -97,214 +112,109 @@ priv fn heading(route: str) -> str {
         "link" => "Open a link"
         "episodes" => "Episodes"
         "subtitles" => "Subtitles"
-        _ => "Choose a stream"
+        _ => "Streams"
     }
 }
 
-priv fn subtitle_buttons(mut v: ui.View<Msg>, p: Palette, s: State) {
-    if s.page.subtitle.is_empty() {
-        if s.page.route == "streams" { button(mut v, p, "subs", "Find subtitles", false, .Subtitles) }
-        button(mut v, p, "file-sub", "Add subtitle file", false, .SubtitleFile)
-    } else {
-        button(mut v, p, "clear-sub", "×  ${short(s.page.subtitle_label, 38)}", false, .ClearSubtitle)
-    }
-}
-
-priv fn toolbar(mut v: ui.View<Msg>, p: Palette, s: State) {
-    let r = s.page.route
-    v.row("bar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        if !s.back.is_empty() { button(mut v, p, "back", "‹  Back", false, .Back) }
-        label(mut v, "heading", heading(r), 29.0, ui.FACE_BOLD, p.ink)
-        v.spacer("fill", .Fill, .Hug)
-        if r != "link" { button(mut v, p, "link", "Open link", false, .Navigate("link")) }
-        button(mut v, p, "file", "Open file", true, .Open)
-    }
-    if !s.back.is_empty() {
-        label(mut v, "title", short(s.page.selected.title, 68), 19.0, ui.FACE_SEMIBOLD, p.ink)
-        if !s.page.selected.genres.is_empty() {
-            label(mut v, "genres", short(std.text.join(s.page.selected.genres, "   ·   "), 70), 13.0, ui.FACE_MEDIUM, p.accent)
-        }
-        let body = v.style(ui.Style { color: .Some(p.quiet), font: face(14.0, ui.FACE_REGULAR) })
-        v.text_box("about", short(s.page.selected.description, 280), .Fill, .Hug, body)
-        if r == "streams" && !s.loading && s.page.items.len() > 0 {
-            v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                button(mut v, p, "best", "Play first match", true, .Select(0))
-                subtitle_buttons(mut v, p, s)
-            }
-        }
-        return
-    }
-    if r == "settings" { return }
-    if r == "calendar" {
-        label(mut v, "period", "Recent and upcoming episodes from your favorite series", 14.0, ui.FACE_MEDIUM, p.quiet)
-        return
-    }
-    let hint = match r {
-        "addons" => "Paste an add-on manifest URL"
-        "link" => "Paste a magnet link or direct video URL"
-        "movie" => "Search movies"
-        "series" => "Search series"
-        _ => "Search your library"
-    }
-    let action = match r { "addons" => "Install", "link" => "Play", _ => "Search" }
-    let edit = v.style(ui.Style { bg: .Some(p.panel), color: .Some(p.ink), radius: 9.0, pad: ui.Insets.xy(14.0, 7.0) })
-    v.row("query", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-        v.field("input", hint, s.field, ui.FieldSpec { style: edit, h: .Fixed(38.0) }) { move value => .Edit(move value) }
-        button(mut v, p, "go", action, r == "link" || r == "addons", .Submit)
-        if catalog(r) {
-            button(mut v, p, "recommend", if s.page.personalized { "Provider order" } else { "For you" }, s.page.personalized, .Recommend)
-        }
-        if catalog(r) || is_library(r) {
-            if s.page.query.is_empty() { button(mut v, p, "refresh", "Refresh", false, .Refresh) }
-            else { button(mut v, p, "clear", "Clear", false, .Clear) }
-        }
-    }
-}
-
-priv fn grid_card(mut v: ui.View<Msg>, p: Palette, item: Item, card: Card, i: u64, w: f32, removable: bool) {
-    let h = w * 1.5
-    let poster = v.style(ui.Style {
-        radius: 10.0, clip_children: true, bg: .Some(p.panel), hover_opacity: .Some(0.8),
+priv fn tool(mut v: ui.View<Msg>, p: Palette, key: str, icon: str, text: str, move msg: Msg) {
+    let style = v.style(ui.Style {
+        radius: 8.0, hover_bg: .Some(p.hover), pressed_opacity: .Some(0.58)
     })
-    let title = v.style(ui.Style { font: face(14.0, ui.FACE_SEMIBOLD), color: .Some(p.ink), clip_children: true })
-    v.col_ix(i, ui.Box { w: .Fixed(w), gap: 7.0 }) { mut v =>
-        v.col("cover", ui.Box { style: poster, w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
-            v.on_click(.Select(i))
-            if card.image.raw != 0 {
-                v.image("poster", ui.Size { w, h }, card.image)
-            } else {
-                symbol(mut v, if item.source.is_empty() { "film" } else { "play.circle.fill" }, 34.0, p.quiet)
-            }
-        }
-        if card.percent > 0 && card.percent < 100 {
-            let progress = v.style(ui.Style { bg: .Some(p.accent), radius: 1.5 })
-            v.rect("position", ui.Box { w: .Fixed(w * card.percent.to_f32() / 100.0), h: .Fixed(3.0), style: progress })
-        }
-        v.text_box("name", short(item.title, 80), .Fill, .Fixed(19.0), title)
-        v.on_click(.Select(i))
-        v.row("details", ui.Box { align: .Center, h: .Fixed(20.0) }) { mut v =>
-            label(mut v, "year", card.caption, 12.0, ui.FACE_MEDIUM, p.quiet)
-            v.spacer("gap", .Fill, .Hug)
-            if removable {
-                v.row("remove", ui.Box { w: .Fixed(28.0) }) { mut v =>
-                    v.on_click(.Remove(i))
-                    symbol(mut v, "trash", 14.0, p.quiet)
-                }
-            }
-            symbol(mut v, if card.saved { "heart.fill" } else { "heart" }, 15.0, if card.saved { p.accent } else { p.quiet })
-            v.on_click(.Save(i))
-        }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(36.0), gap: 6.0, align: .Center, style, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        symbol(mut v, icon, 15.0, p.ink)
+        if !text.is_empty() { label(mut v, "text", text, 13.0, ui.FACE_MEDIUM, p.ink) }
     }
 }
 
-priv fn grid(mut v: ui.View<Msg>, p: Palette, s: State) {
-    let available = v.width() - 268.0
-    let cols = std.num.max(2u64, ((available + 18.0) / 163.0).to_u64())
-    let width = (available + 18.0) / cols.to_f32() - 18.0
-    for line in 0..((s.cards.len() + cols - 1) / cols) {
-        v.row_ix(line, ui.Box { gap: 18.0 }) { mut v =>
-            for i in (line * cols)..std.num.min(s.cards.len(), (line + 1) * cols) {
-                grid_card(mut v, p, s.page.items[i + s.page.offset], s.cards[i], i, width, s.page.route == "history")
-            }
-        }
-    }
-}
-
-priv fn list(mut v: ui.View<Msg>, p: Palette, s: State) {
-    let style = v.style(ui.Style { bg: .Some(p.panel), hover_bg: .Some(p.hover), radius: 11.0 })
-    let title = v.style(ui.Style { color: .Some(p.ink), font: face(15.0, ui.FACE_SEMIBOLD) })
-    let note = v.style(ui.Style { color: .Some(p.quiet), font: face(13.0, ui.FACE_REGULAR) })
-    for i in 0..s.cards.len() {
-        let item = s.page.items[s.page.offset + i]
-        v.row_ix(i, ui.Box { style, gap: 15.0, align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
-            let addon = s.page.route == "addons"
-            if !addon { v.on_click(.Select(i)) }
-            symbol(mut v, if addon { "puzzlepiece.extension" } else if s.page.route == "subtitles" { "captions.bubble" } else { "play.fill" }, 18.0, p.accent)
-            v.col("text", ui.Box { gap: 5.0 }) { mut v =>
-                v.text_box("title", short(item.title, 98), .Fill, .Hug, title)
-                if !item.description.is_empty() {
-                    v.text_box("description", short(item.description, 180), .Fill, .Hug, note)
-                }
-            }
-            if addon { button(mut v, p, "remove", "Remove", false, .Remove(i)) }
-            else if s.page.route == "calendar" {
-                label(mut v, "date", item.year, 14.0, ui.FACE_MEDIUM, p.accent)
-            }
-            else if s.page.route == "streams" {
-                label(mut v, "kind", if item.source.starts_with("magnet:") { "Torrent" } else { "Direct" }, 13.0, ui.FACE_MEDIUM, p.quiet)
-            }
-        }
-    }
-}
-
-priv fn content(mut v: ui.View<Msg>, p: Palette, s: State) {
+priv fn toolbar(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
     let r = s.page.route
-    if r == "settings" {
-        button(mut v, p, "theme", if s.prefs.light { "Theme: Light" } else { "Theme: Dark" }, false, .Theme)
-        button(mut v, p, "quality", "Preferred stream: ${quality_label(s.prefs.quality)}", false, .Quality)
-        button(mut v, p, "auto", if s.prefs.autoplay { "Play next episode: On" } else { "Play next episode: Off" }, false, .Autoplay)
-        button(mut v, p, "history", if s.private_session { "History and resume: Paused for this session" } else { "History and resume: On" }, false, .Privacy)
-        label(mut v, "privacy", "History stores source links on this Mac. Pausing it still allows caching and network requests.", 13.0, ui.FACE_MEDIUM, p.quiet)
-        button(mut v, p, "cache", if s.confirm_cache { "Confirm deletion of cached posters and torrent data" } else { "Clear media cache…" }, false, .ClearCache)
-        label(mut v, "keys", "⌘O  Open file       ⌘L  Open link       Esc  Back", 14.0, ui.FACE_MEDIUM, p.quiet)
-        label(mut v, "keys2", "Player:  Space  Pause       f  Fullscreen       j  Subtitles       q  Close", 14.0, ui.FACE_MEDIUM, p.quiet)
-        return
-    }
-    if r == "link" {
-        v.row("subs", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            subtitle_buttons(mut v, p, s)
-            label(mut v, "hint", "Applies to the link or file you open here.", 13.0, ui.FACE_MEDIUM, p.quiet)
+    let compact = width < 740.0
+    v.row("toolbar", ui.Box { h: .Fixed(76.0), gap: 6.0, align: .Center }) { mut v =>
+        if !s.back.is_empty() { tool(mut v, p, "back", "chevron.left", "Back", .Back) }
+        label(mut v, "heading", heading(r), if compact { 22.0 } else { 26.0 }, ui.FACE_BOLD, p.ink)
+        v.spacer("air", .Fill, .Hug)
+        if catalog(r) || is_library(r) {
+            let shell = v.style(ui.Style { radius: 10.0, bg: .Some(p.panel) })
+            let input = v.style(ui.Style { color: .Some(p.ink), bg: .Some(p.panel), font: face(13.5, ui.FACE_REGULAR), pad: ui.Insets.xy(4.0, 7.0) })
+            let hint = if r == "movie" { "Search movies" } else if r == "series" { "Search series" } else { "Search library" }
+            v.row("search", ui.Box { style: shell, w: .Fixed(std.num.min(350.0, width * 0.38)), h: .Fixed(37.0), align: .Center }) { mut v =>
+                tool(mut v, p, "find", "magnifyingglass", "", .Submit)
+                v.field(r, hint, s.field, ui.FieldSpec { style: input, h: .Fixed(34.0) }) { move text => .Edit(move text) }
+                if !s.field.is_empty() || !s.page.query.is_empty() { tool(mut v, p, "clear", "xmark.circle.fill", "", .Clear) }
+            }
+            tool(mut v, p, "refresh", "arrow.clockwise", "", .Refresh)
+            let line = v.style(ui.Style { bg: .Some(p.line) })
+            v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fixed(20.0), style: line })
         }
-        label(mut v, "privacy", "Torrent peers can see your IP address. Use Open file for a saved .torrent.", 13.0, ui.FACE_MEDIUM, p.quiet)
-        return
+        if r != "link" { tool(mut v, p, "link", "link", if compact { "" } else { "Open link" }, .Navigate("link")) }
+        tool(mut v, p, "file", "folder", if compact { "" } else { "Open file" }, .Open)
     }
-    if s.loading { label(mut v, "loading", "Loading…", 15.0, ui.FACE_MEDIUM, p.quiet); return }
-    if s.cards.is_empty() {
-        let hint = match r {
-            "streams" => "No streams found. Install a compatible source add-on or open a file."
-            "subtitles" => "No subtitles found. Install a subtitle add-on or choose a local subtitle file."
-            "addons" => "Install a Stremio add-on with its manifest URL."
-            "favorites" => "Click the heart on a title to save it here."
-            "history" => "Your recently played videos will appear here."
-            "continue" => "Unfinished videos will appear here."
-            "calendar" => "No dated episodes found. Add a series to Favorites to follow its releases."
-            _ => "No results found."
+}
+
+priv fn page_controls(mut v: ui.View<Msg>, p: Palette, s: State) {
+    if s.page.items.len() <= BATCH { return }
+    v.row("pages", ui.Box { align: .Center, gap: 16.0, justify: .Center }) { mut v =>
+        if s.page.offset > 0 { tool(mut v, p, "prev", "chevron.left", "Previous", .Previous) }
+        label(mut v, "count", "${s.page.offset+1}–${s.page.offset+s.cards.len()} of ${s.page.items.len()}", 13.0, ui.FACE_MEDIUM, p.quiet)
+        if s.page.offset + BATCH < s.page.items.len() { tool(mut v, p, "next", "chevron.right", "Next", .Next) }
+    }
+}
+
+priv fn content(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
+    let r = s.page.route
+    if !s.stage.slides.is_empty() { spotlight(mut v, s, width) }
+    if catalog(r) || is_library(r) {
+        if s.loading {
+            gallery_loading(mut v, p, s, width)
+            return
         }
-        label(mut v, "empty", hint, 14.0, ui.FACE_MEDIUM, p.quiet)
-        if r == "streams" { button(mut v, p, "addons", "Manage add-ons", false, .Navigate("addons")) }
-        return
-    }
-    if catalog(r) || is_library(r) { grid(mut v, p, s) } else { list(mut v, p, s) }
-    if s.page.items.len() > BATCH {
-        v.row("pagination", ui.Box { align: .Center, gap: 12.0, justify: .Center }) { mut v =>
-            if s.page.offset > 0 { button(mut v, p, "prev", "Previous", false, .Previous) }
-            label(mut v, "count", "${s.page.offset+1}–${s.page.offset+s.cards.len()} of ${s.page.items.len()}", 13.0, ui.FACE_MEDIUM, p.quiet)
-            if s.page.offset + BATCH < s.page.items.len() { button(mut v, p, "next", "Next", false, .Next) }
+        if s.cards.is_empty() { empty_panel(mut v, p, s, width); return }
+        if catalog(r) || !s.page.query.is_empty() {
+            let title = if !s.page.query.is_empty() { "Search results" }
+                else if s.page.personalized { "For you" } else { "Popular now" }
+            v.row("section", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets { top: 5.0 } }) { mut v =>
+                label(mut v, "title", title, 21.0, ui.FACE_BOLD, p.ink)
+                v.spacer("fill", .Fill, .Hug)
+                if catalog(r) {
+                    if s.page.personalized { tool(mut v, p, "popular", "chart.bar", "Popular", .Recommend) }
+                    else { tool(mut v, p, "picks", "heart", "For you", .Recommend) }
+                }
+            }
         }
-    }
+        gallery(mut v, p, s, width)
+    } else if s.loading {
+        v.row("busy", ui.Box { h: .Fixed(120.0), align: .Center, justify: .Center }) { mut v =>
+            loading_signal(mut v, p, s)
+        }
+    } else { panels(mut v, p, s, width) }
+    page_controls(mut v, p, s)
+    v.spacer("tail", .Fill, .Fixed(12.0))
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let p = colors(s.prefs.light)
     let root = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    let side: f32 = 198.0
+    let pad: f32 = if v.width() < 1000.0 { 20.0 } else { 30.0 }
+    let width = std.num.max(300.0, v.width() - side - pad * 2.0 - 1.0)
     v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
         v.key(.Char(111), ui.Mods { cmd: true }, .Open)
         v.key(.Char(108), ui.Mods { cmd: true }, .Navigate("link"))
         v.key(.Escape, ui.Mods {}, .Back)
         v.key(.Enter, ui.Mods {}, .Submit)
-        rail(mut v, p, s)
-        v.col("main", ui.Box { h: .Fill, pad: ui.Insets.xy(28.0, 24.0), gap: 19.0 }) { mut v =>
-            toolbar(mut v, p, s)
-            if !s.error.is_empty() { label(mut v, "error", short(s.error, 100), 14.0, ui.FACE_MEDIUM, p.accent) }
-            v.scroll("results${s.revision}", ui.Box { h: .Fill, gap: 18.0 }) { mut v => content(mut v, p, s) }
-            if s.playing || !s.status.is_empty() {
-                v.row("playback", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                    symbol(mut v, "waveform", 18.0, p.accent)
-                    label(mut v, "stats", short(s.status, 85), 13.0, ui.FACE_MEDIUM, p.ink)
-                    v.spacer("space", .Fill, .Hug)
-                    button(mut v, p, "stop", if s.playing { "Stop" } else { "Dismiss" }, false, .Stop)
-                }
+        rail(mut v, p, s, side)
+        v.col("main", ui.Box { h: .Fill, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+            toolbar(mut v, p, s, width)
+            if !s.error.is_empty() {
+                let error = v.style(ui.Style { color: .Some(p.accent), font: face(13.0, ui.FACE_MEDIUM), pad: ui.Insets { bottom: 14.0 } })
+                v.text_box("error", short(s.error, 140), .Fill, .Hug, error)
             }
+            let body = v.style(ui.Style { fade_enter: true, enter_dy: 9.0 })
+            v.scroll("results${s.revision}", ui.Box { style: body, h: .Fill, gap: 18.0 }) { mut v =>
+                content(mut v, p, s, width)
+            }
+            if s.playing || !s.status.is_empty() { transport(mut v, p, s) }
         }
     }
 }

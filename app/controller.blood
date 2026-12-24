@@ -9,6 +9,7 @@ pub linear struct Runtime {
     pub db: str
     pub fetch: Child = Child {}
     pub posters: Child = Child {}
+    pub backdrops: Child = Child {}
     pub player: Child = Child {}
     pub response: str = ""
     pub session: Session = Session {}
@@ -17,9 +18,10 @@ pub linear struct Runtime {
 }
 
 pub fn shutdown(move rt: Runtime) needs { std.sys.Process } {
-    let Runtime { fetch, posters, player, .. } = move rt
+    let Runtime { fetch, posters, backdrops, player, .. } = move rt
     close_child(move fetch)
     close_child(move posters)
+    close_child(move backdrops)
     close_child(move player)
 }
 
@@ -52,7 +54,11 @@ priv fn clear_cards(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Se
 
 priv fn show(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
     clear_cards(mut s, mut rt, mut sh)
+    s.page_ms = s.now_ms
+    s.elapsed_ms = 0
+    s.animate_until = s.now_ms + 880
     if s.page.offset >= s.page.items.len() { s.page.offset = 0 }
+    prepare_stage(mut s, mut rt, mut sh)
     let args: Vec<str> = ["${rt.cache}/Posters"]
     let any = false
     if s.page.items.is_empty() { return }
@@ -82,6 +88,7 @@ priv fn reload(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Service
     s.loading = false
     s.error = ""
     s.page.items.clear()
+    s.page.feature = 0
     let r = s.page.route.clone()
     let query = s.page.query.clone()
     let kind = s.page.selected.r#type.clone()
@@ -117,6 +124,7 @@ priv fn start(mut s: State, mut rt: Runtime, item: Item, move queue: Vec<Item>) 
     rt.session = Session { media: item.clone(), position: pos, queue: move queue }
     launch(mut rt.player, "${rt.bin}/bloodstream-player", player_args(item, pos, rt.cache, s.page.subtitle, rt.headless))
     s.playing = true
+    s.play_percent = 0.0
     s.status = "Opening ${item.title}…"
     s.error = ""
 }
@@ -258,12 +266,14 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
             }
         }
         .Previous => {
-            if i >= BATCH { s.page.offset -= BATCH; show(mut s, mut rt, mut sh) }
+            if i >= BATCH { s.page.offset -= BATCH; s.page.feature = 0; show(mut s, mut rt, mut sh) }
         }
         .Next => {
-            if i+BATCH < s.page.items.len() { s.page.offset += BATCH; show(mut s, mut rt, mut sh) }
+            if i+BATCH < s.page.items.len() { s.page.offset += BATCH; s.page.feature = 0; show(mut s, mut rt, mut sh) }
         }
         .Theme => s.prefs.light = !s.prefs.light
+        .Motion => s.prefs.reduce_motion = !s.prefs.reduce_motion
+        .Feature(index) => change_feature(mut s, index)
         .Autoplay => s.prefs.autoplay = !s.prefs.autoplay
         .Quality => s.prefs.quality = (s.prefs.quality + 1) % 4
         .Privacy => s.private_session = !s.private_session
@@ -275,6 +285,7 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
                 reload(mut s, mut rt, mut sh)
             } else if personalize(mut s.page.items, library_list(rt.db, "all", "")) {
                 s.page.personalized = true
+                s.page.feature = 0
                 show(mut s, mut rt, mut sh)
             } else { s.error = "Favorite a movie or series with genre information to get recommendations." }
         }
@@ -283,6 +294,7 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
             if !s.confirm_cache { s.confirm_cache = true; return }
             s.confirm_cache = false
             stop_child(mut rt.posters)
+            stop_child(mut rt.backdrops)
             if clear_cache(rt.cache) { s.status = "Poster and torrent caches cleared." }
             else { s.error = "Could not clear the cache. Check folder permissions." }
         }
