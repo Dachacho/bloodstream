@@ -1,5 +1,11 @@
 namespace addons
 
+@derive(std.Json)
+priv struct LegacyStored {
+    url: str
+    manifest: str
+}
+
 priv fn test_json(text: str) -> std.json.Value {
     std.json.decode_value_bytes(std.bytes.of_str(text), 16) ?? std.json.Value.Null
 }
@@ -237,6 +243,8 @@ test "Item JSON always includes every field" {
     assert encoded.contains("\"source\":\"\"")
     assert encoded.contains("\"index\":-1")
     assert encoded.contains("\"url\":\"\"")
+    assert encoded.contains("\"enabled\":true")
+    assert encoded.contains("\"configure_url\":\"\"")
 }
 
 test "persistence and actions work offline with installed manifests" {
@@ -550,4 +558,142 @@ test "custom camelCase extras preserve manifest key names and match case-insensi
     let lower_spec = parse_browse_spec("{\"extra\":{\"lastvideosids\":\"tt1\"}}")?
     let lower_extra = build_catalog_extra(c, lower_spec)?
     assert lower_extra == "lastVideosIds=tt1"
+}
+
+test "configure URL derivation enforces HTTPS or loopback HTTP and manifest suffix" {
+    let https_manifest = parse_manifest("{\"id\":\"cfg.addon\",\"name\":\"Cfg\",\"resources\":[\"stream\"],\"behaviorHints\":{\"configurable\":true}}") ?? default_cinemeta().manifest
+    let plain_manifest = parse_manifest("{\"id\":\"plain.addon\",\"name\":\"Plain\",\"resources\":[\"stream\"]}") ?? default_cinemeta().manifest
+    assert https_manifest.configurable
+    assert !plain_manifest.configurable
+    assert configure_url("https://cfg.example/addon/manifest.json", true) == "https://cfg.example/addon/configure"
+    assert configure_url("https://cfg.example/manifest.json?token=abc", true) == "https://cfg.example/configure?token=abc"
+    assert configure_url("http://127.0.0.1:8080/manifest.json", true) == "http://127.0.0.1:8080/configure"
+    assert configure_url("http://localhost:9000/path/manifest.json", true) == "http://localhost:9000/path/configure"
+    assert configure_url("http://[::1]:9000/manifest.json", true) == "http://[::1]:9000/configure"
+    assert configure_url("https://cfg.example/manifest.json", false) == ""
+    assert configure_url("http://cfg.example/manifest.json", true) == ""
+    assert configure_url("https://cfg.example/addon", true) == ""
+    assert configure_url("ftp://cfg.example/manifest.json", true) == ""
+    assert configure_url("javascript:alert(1)", true) == ""
+    assert configure_url("file:///Applications/Calc.app/manifest.json", true) == ""
+    assert derive_configure_url("stremio://cfg.example/manifest.json", true) is .None
+    assert derive_configure_url("https://cfg.example/manifest.json", false) is .None
+}
+
+test "legacy stored addons default enabled and toggle persists metadata" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs_addons_legacy_tests")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let manifest_text = "{\"id\":\"legacy.addon\",\"name\":\"Legacy\",\"description\":\"Old\",\"resources\":[\"stream\"],\"types\":[\"movie\"],\"behaviorHints\":{\"configurable\":true}}"
+        let legacy = Vec.new<LegacyStored>()
+        legacy.push(LegacyStored {
+            url: "https://legacy.example/manifest.json",
+            manifest: manifest_text,
+        })
+        std.sys.Fs.write_atomic(store_path(dir), std.bytes.of_str(std.json.encode(legacy)))?
+        let loaded = load_addons(dir)
+        assert loaded.len() == 1
+        assert loaded[0].enabled
+        assert loaded[0].manifest.configurable
+        let rows = execute(dir, "installed", "", "").ok() ?? []
+        assert rows.len() == 1
+        assert rows[0].enabled
+        assert rows[0].configure_url == "https://legacy.example/configure"
+        assert rows[0].health == "ok" && rows[0].health_detail.len() > 0
+
+        let configured = execute_json(dir, "configure-url", "https://legacy.example/manifest.json", "")?
+        assert configured == "\"https://legacy.example/configure\""
+        let non_config = execute_json(dir, "configure-url", "https://legacy.example/manifest.json", "false")?
+        assert non_config == "\"\""
+        let bad_scheme = execute_json(dir, "configure-url", "ftp://legacy.example/manifest.json", "")
+        assert bad_scheme is .Err(AddonError.Unsupported)
+
+        let toggled = execute(dir, "toggle", "https://legacy.example/manifest.json", "").ok() ?? []
+        assert toggled.len() == 1 && !toggled[0].enabled
+        assert (std.sys.Fs.read_text(store_path(dir)) ?? "").contains("\"enabled\":false")
+        let after_off = load_addons(dir)
+        assert after_off.len() == 1 && !after_off[0].enabled
+        let toggled_back = execute(dir, "toggle", "https://legacy.example/manifest.json", "").ok() ?? []
+        assert toggled_back.len() == 1 && toggled_back[0].enabled
+        let bad_toggle = execute(dir, "toggle", "https://missing.example/manifest.json", "")
+        assert bad_toggle is .Err(AddonError.InvalidInput)
+        let bad_url_toggle = execute(dir, "toggle", "ftp://legacy.example/manifest.json", "")
+        assert bad_url_toggle is .Err(AddonError.Unsupported)
+    }
+}
+
+test "disabled addons are skipped in discovery and streams while kept in list and diagnostics" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs_addons_disabled_tests")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let enabled_manifest = parse_manifest("{\"id\":\"enabled.addon\",\"name\":\"Enabled\",\"resources\":[\"catalog\"],\"types\":[\"movie\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\"}]}") ?? default_cinemeta().manifest
+        let disabled_manifest = parse_manifest("{\"id\":\"disabled.addon\",\"name\":\"Disabled\",\"resources\":[\"catalog\",{\"name\":\"stream\",\"idPrefixes\":[\"tt\"]},{\"name\":\"subtitles\",\"idPrefixes\":[\"tt\"]},{\"name\":\"meta\",\"idPrefixes\":[\"tt\"]}],\"types\":[\"movie\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\"}]}") ?? default_cinemeta().manifest
+        let addons = Vec.new<Addon>()
+        addons.push(Addon { url: "https://enabled.example/manifest.json", manifest: enabled_manifest })
+        addons.push(Addon { url: "https://disabled.example/manifest.json", manifest: disabled_manifest, enabled: false })
+        save_addons(dir, addons)?
+
+        let rows = execute(dir, "installed", "", "").ok() ?? []
+        assert rows.len() == 2
+        assert rows[0].enabled && !rows[1].enabled
+        assert rows[1].title == "Disabled"
+        let diag = diagnose_report(dir).ok() ?? []
+        assert diag.len() == 2
+        assert diag[0].enabled && !diag[1].enabled
+        assert !diag[1].configurable && diag[1].configure_url == ""
+
+        let catalogs = catalogs_report(dir, "").ok() ?? []
+        assert catalogs.len() == 1 && catalogs[0].addon_id == "enabled.addon"
+        let home = home_catalogs_report(dir).ok() ?? []
+        assert home.len() == 3
+        let has_disabled = false
+        for info in home {
+            if info.addon_id == "disabled.addon" { has_disabled = true }
+        }
+        assert !has_disabled
+        let streams = execute(dir, "streams", "movie", "tt1").ok() ?? []
+        assert streams.len() == 0
+        let subtitles = execute(dir, "subtitles", "movie", "tt1").ok() ?? []
+        assert subtitles.len() == 0
+        let disabled_browse = browse(dir, "movie", "{\"addon\":\"disabled.addon\"}")
+        assert disabled_browse is .Err(AddonError.InvalidInput)
+    }
+}
+
+test "move reorders addons persistently and clamps boundaries" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs_addons_move_tests")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let m = parse_manifest("{\"id\":\"move.addon\",\"name\":\"Move\",\"resources\":[\"stream\"]}") ?? default_cinemeta().manifest
+        let addons = Vec.new<Addon>()
+        addons.push(Addon { url: "https://a.example/manifest.json", manifest: m.clone() })
+        addons.push(Addon { url: "https://b.example/manifest.json", manifest: m.clone() })
+        addons.push(Addon { url: "https://c.example/manifest.json", manifest: m.clone() })
+        save_addons(dir, addons)?
+        let order_u = execute(dir, "move", "https://b.example/manifest.json", "up").ok() ?? []
+        assert order_u.len() == 3
+        assert order_u[0].url == "https://b.example/manifest.json"
+        assert order_u[1].url == "https://a.example/manifest.json"
+        assert order_u[2].url == "https://c.example/manifest.json"
+        let loaded = load_addons(dir)
+        assert loaded[0].url == "https://b.example/manifest.json"
+        assert loaded[1].url == "https://a.example/manifest.json"
+        let top_up = execute(dir, "move", "https://b.example/manifest.json", "up").ok() ?? []
+        assert top_up[0].url == "https://b.example/manifest.json"
+        let bottom_down = execute(dir, "move", "https://c.example/manifest.json", "down").ok() ?? []
+        assert bottom_down[2].url == "https://c.example/manifest.json"
+        let moved_down = execute(dir, "move", "https://b.example/manifest.json", "down").ok() ?? []
+        assert moved_down[0].url == "https://a.example/manifest.json"
+        assert moved_down[1].url == "https://b.example/manifest.json"
+        assert moved_down[2].url == "https://c.example/manifest.json"
+        let moved_c_up = execute(dir, "move", "https://c.example/manifest.json", "up").ok() ?? []
+        assert moved_c_up[1].url == "https://c.example/manifest.json"
+        let bad_dir = execute(dir, "move", "https://c.example/manifest.json", "sideways")
+        assert bad_dir is .Err(AddonError.InvalidInput)
+        let missing = execute(dir, "move", "https://missing.example/manifest.json", "up")
+        assert missing is .Err(AddonError.InvalidInput)
+    }
 }

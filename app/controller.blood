@@ -30,6 +30,23 @@ priv fn launch(mut target: Child, exe: str, args: Vec<str>) needs { std.sys.Proc
     close_child(move old)
 }
 
+priv fn open_browser(url: str) -> bool needs { std.sys.Process } {
+    if !browser_url_valid(url) { return false }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, 5000000000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if out.timed_out { return false }
+    match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
 priv fn saved_card(item: Item, saved: Option<Record>) -> Card {
     let card = Card { caption: short(item.year, 14) }
     if saved is .Some(rec) {
@@ -397,6 +414,37 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
                 if !library_remove(rt.db, s.page.items[i+k].key) { s.error = "Could not remove the title."; return }
                 reload(mut s, mut rt, mut sh)
             }
+        }
+        .ToggleAddon(k) => {
+            if s.page.route != "addons" || s.loading || k >= s.cards.len() { return }
+            let idx = i + k
+            if idx >= s.page.items.len() { return }
+            let url = s.page.items[idx].url.clone()
+            if url.is_empty() { s.error = "This add-on has no manifest URL."; return }
+            request(mut s, mut rt, "toggle", url, "")
+        }
+        .MoveAddon { index: k, up } => {
+            if s.page.route != "addons" || s.loading || k >= s.cards.len() { return }
+            let idx = i + k
+            if idx >= s.page.items.len() { return }
+            let url = s.page.items[idx].url.clone()
+            if url.is_empty() { s.error = "This add-on has no manifest URL."; return }
+            request(mut s, mut rt, "move", url, if up { "up" } else { "down" })
+        }
+        .ConfigureAddon(k) => {
+            if s.page.route != "addons" || k >= s.cards.len() { return }
+            let idx = i + k
+            if idx >= s.page.items.len() { return }
+            let url = s.page.items[idx].configure_url.trim().clone()
+            if !browser_url_valid(url) {
+                s.error = "This add-on has no valid configuration page."
+                return
+            }
+            if !open_browser(url) {
+                s.error = "Could not open the add-on configuration page."
+                return
+            }
+            s.status = "Opened add-on configuration in your browser."
         }
         .Previous => {
             if i >= BATCH { s.page.offset -= BATCH; s.page.feature = 0; show(mut s, mut rt, mut sh) }

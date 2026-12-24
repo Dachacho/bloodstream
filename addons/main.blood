@@ -27,12 +27,16 @@ pub struct Item {
     catalog_count: u64 = 0
     health: str = ""
     health_detail: str = ""
+    enabled: bool = true
+    configure_url: str = ""
 }
 
 @derive(std.Json)
 pub struct StoredAddon {
     url: str = ""
     manifest: str = ""
+    enabled: bool = true
+    configurable: bool = false
 }
 
 @derive(Copy, Eq)
@@ -141,6 +145,9 @@ pub struct AddonDiagnosis {
     pub types: Vec<str> = []
     pub id_prefixes: Vec<str> = []
     pub catalog_count: u64 = 0
+    pub enabled: bool = true
+    pub configurable: bool = false
+    pub configure_url: str = ""
 }
 
 priv struct Manifest {
@@ -155,11 +162,13 @@ priv struct Manifest {
     catalogs: Vec<CatalogEntry>
     parse_warnings: Vec<str>
     raw: str
+    configurable: bool
 }
 
 priv struct Addon {
     url: str
     manifest: Manifest
+    enabled: bool = true
 }
 
 priv struct StreamRow {
@@ -357,6 +366,13 @@ priv fn parse_u64_value(v: std.json.Value) -> Option<u64> {
     }
 }
 
+priv fn parse_bool_text(raw: str) -> Option<bool> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t == "true" || t == "1" || t == "yes" || t == "on" { return .Some(true) }
+    if t == "false" || t == "0" || t == "no" || t == "off" { return .Some(false) }
+    .None
+}
+
 priv fn parse_bool_value(v: std.json.Value) -> Option<bool> {
     match v {
         .Bool { value } => .Some(value),
@@ -481,6 +497,40 @@ priv fn normalize_url(raw: str, append_manifest: bool) -> str fails { AddonError
         "${scheme}://${authority}${new_path}${query}"
     } else {
         "${scheme}://${nofrag}"
+    }
+}
+
+priv fn derive_configure_url_checked(manifest_url: str, configurable: bool) -> Option<str> fails { AddonError } {
+    if !configurable { return .None }
+    let raw = manifest_url.trim()
+    let lower = std.text.ascii_lower_str(raw)
+    if !lower.starts_with("https://") && !lower.starts_with("http://") { return .None }
+    let canonical = normalize_url(raw, true)?
+    let q = find_sub(canonical, "?") ?? canonical.len()
+    let base = slice_str(canonical, 0, q)
+    let query = slice_str(canonical, q, canonical.len())
+    let suffix = "/manifest.json"
+    if !base.ends_with(suffix) { return .None }
+    let stem = slice_str(base, 0, base.len() - suffix.len())
+    let out = "${stem}/configure${query}"
+    let _valid = normalize_url(out, false)?
+    .Some(out)
+}
+
+// Derives <base>/configure from an add-on manifest URL. Only HTTPS or
+// loopback HTTP URLs are accepted, and only configurable manifests get one.
+pub fn derive_configure_url(manifest_url: str, configurable: bool) -> Option<str> {
+    try { derive_configure_url_checked(manifest_url, configurable)? } catch {
+        AddonError.Usage | AddonError.InvalidUrl | AddonError.Unsupported | AddonError.Network |
+        AddonError.TooLarge | AddonError.Http | AddonError.BadJson | AddonError.InvalidManifest |
+        AddonError.InvalidInput | AddonError.Io => .None,
+    }
+}
+
+pub fn configure_url(manifest_url: str, configurable: bool) -> str {
+    match derive_configure_url(manifest_url, configurable) {
+        .Some(url) => url,
+        .None => "",
     }
 }
 
@@ -792,6 +842,17 @@ priv fn parse_manifest(body: str) -> Option<Manifest> {
         .None => {}
     }
 
+    let configurable = false
+    match v_get(root, "behaviorHints") {
+        .Some(bh) => if v_is_object(bh) {
+            match v_get(bh, "configurable") {
+                .Some(cv) => if v_bool(cv) { configurable = true },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+
     .Some(Manifest {
         id: id,
         name: name,
@@ -804,6 +865,7 @@ priv fn parse_manifest(body: str) -> Option<Manifest> {
         catalogs: catalogs,
         parse_warnings: parse_warnings,
         raw: body.clone(),
+        configurable: configurable,
     })
 }
 
@@ -862,7 +924,9 @@ priv fn default_cinemeta() -> Addon {
             catalogs: catalogs,
             parse_warnings: [],
             raw: "{}",
+            configurable: false,
         },
+        enabled: true,
     }
 }
 
@@ -1063,9 +1127,18 @@ priv fn load_addons(dir: str) -> Vec<Addon> needs { std.sys.Fs } {
     for s in stored {
         if s.url.len() == 0 || s.manifest.len() == 0 { continue }
         match parse_manifest(s.manifest) {
-            .Some(m) => out.push(Addon { url: s.url.clone(), manifest: m }),
+            .Some(m) => out.push(Addon { url: s.url.clone(), manifest: m, enabled: s.enabled }),
             .None => {}
         }
+    }
+    out
+}
+
+priv fn load_enabled_addons(dir: str) -> Vec<Addon> needs { std.sys.Fs } {
+    let out = Vec.new<Addon>()
+    let addons = load_addons(dir)
+    for a in move addons {
+        if a.enabled { out.push(a) }
     }
     out
 }
@@ -1073,7 +1146,12 @@ priv fn load_addons(dir: str) -> Vec<Addon> needs { std.sys.Fs } {
 priv fn save_addons(dir: str, addons: Vec<Addon>) -> () needs { std.sys.Fs } fails { AddonError } {
     let stored = Vec.new<StoredAddon>()
     for a in addons {
-        stored.push(StoredAddon { url: a.url.clone(), manifest: a.manifest.raw.clone() })
+        stored.push(StoredAddon {
+            url: a.url.clone(),
+            manifest: a.manifest.raw.clone(),
+            enabled: a.enabled,
+            configurable: a.manifest.configurable,
+        })
     }
     let json = std.json.encode(stored)
     ensure_dir(dir)
@@ -1102,6 +1180,8 @@ priv fn addon_installed_rows(addons: Vec<Addon>) -> Vec<Item> {
             catalog_count: a.manifest.catalogs.len(),
             health: health.clone(),
             health_detail: detail,
+            enabled: a.enabled,
+            configure_url: configure_url(a.url, a.manifest.configurable),
         })
     }
     rows
@@ -1196,7 +1276,7 @@ priv fn catalog_action(dir: str, type_arg: str, query_arg: str) -> Vec<Item> nee
     let typ = std.text.ascii_lower_str(type_arg.trim())
     if typ != "movie" && typ != "series" { fail .InvalidInput }
     let query = query_arg.trim()
-    let addons = load_addons(dir)
+    let addons = load_enabled_addons(dir)
     let candidates = Vec.new<Addon>()
     for a in addons {
         if catalog_available(a.manifest, typ) && select_catalog(a.manifest, typ, query.len() > 0).is_some() {
@@ -1572,7 +1652,7 @@ priv fn browse_action(dir: str, type_arg: str, request_json: str) -> Vec<Item> n
     let typ = std.text.ascii_lower_str(type_arg.trim())
     if typ != "movie" && typ != "series" { fail .InvalidInput }
     let spec = parse_browse_spec(request_json)?
-    let addons = load_addons(dir)
+    let addons = load_enabled_addons(dir)
     let target = match choose_browse_target(addons, typ, spec) {
         .Some(t) => t,
         .None => fail .InvalidInput,
@@ -1648,7 +1728,7 @@ priv fn catalog_info_from(a: Addon, c: CatalogEntry) -> CatalogInfo {
 }
 
 pub fn catalogs_report(dir: str, addon_filter: str) -> Result<Vec<CatalogInfo>, AddonError> needs { std.sys.Fs } {
-    let addons = load_addons(dir)
+    let addons = load_enabled_addons(dir)
     let out = Vec.new<CatalogInfo>()
     for a in addons {
         if !addon_matches(a, addon_filter) { continue }
@@ -1663,7 +1743,7 @@ pub fn catalogs_report(dir: str, addon_filter: str) -> Result<Vec<CatalogInfo>, 
 // always available alongside installed add-on catalogs, and are not duplicated
 // when the user has explicitly installed Cinemeta.
 pub fn home_catalogs_report(dir: str) -> Result<Vec<CatalogInfo>, AddonError> needs { std.sys.Fs } {
-    let addons = load_addons(dir)
+    let addons = load_enabled_addons(dir)
     let builtin = default_cinemeta()
     let installed_cinemeta = false
     for a in addons {
@@ -1811,6 +1891,9 @@ pub fn diagnose_report(dir: str) -> Result<Vec<AddonDiagnosis>, AddonError> need
             types: a.manifest.types.clone(),
             id_prefixes: a.manifest.id_prefixes.clone(),
             catalog_count: a.manifest.catalogs.len(),
+            enabled: a.enabled,
+            configurable: a.manifest.configurable,
+            configure_url: configure_url(a.url, a.manifest.configurable),
         })
     }
     .Ok(out)
@@ -1898,7 +1981,7 @@ priv struct CalendarRow {
 }
 
 priv fn fetch_meta(dir: str, typ: str, ident: str) -> MetaResult needs { std.sys.Fs, std.sys.Process } fails { AddonError } {
-    let addons = load_addons(dir)
+    let addons = load_enabled_addons(dir)
     let chosen: Option<Addon> = .None
     for a in addons {
         if chosen.is_none() && supports_resource(a.manifest, "meta", typ, ident) {
@@ -2726,7 +2809,7 @@ priv fn streams_action(dir: str, type_arg: str, id_arg: str) -> Vec<Item> needs 
     if typ != "movie" && typ != "series" { fail .InvalidInput }
     let ident = id_arg.trim()
     if ident.len() == 0 { fail .InvalidInput }
-    let addons = load_addons(dir)
+    let addons = load_enabled_addons(dir)
     let candidates = Vec.new<Addon>()
     for a in addons {
         if supports_resource(a.manifest, "stream", typ, ident) {
@@ -2931,7 +3014,7 @@ priv fn subtitles_action(dir: str, type_arg: str, id_arg: str) -> Vec<Item> need
     if typ != "movie" && typ != "series" { fail .InvalidInput }
     let ident = id_arg.trim()
     if ident.len() == 0 { fail .InvalidInput }
-    let addons = load_addons(dir)
+    let addons = load_enabled_addons(dir)
     let candidates = Vec.new<Addon>()
     for a in addons {
         if supports_resource(a.manifest, "subtitles", typ, ident) {
@@ -2984,14 +3067,19 @@ pub fn execute(dir: str, action: str, arg1: str, arg2: str) -> Result<Vec<Item>,
             let replaced = false
             for a in move addons {
                 if a.url == u {
-                    next.push(Addon { url: u.clone(), manifest: manifest.clone() })
+                    let keep_enabled = a.enabled
+                    next.push(Addon {
+                        url: u.clone(),
+                        manifest: manifest.clone(),
+                        enabled: keep_enabled,
+                    })
                     replaced = true
                 } else {
                     next.push(a)
                 }
             }
             if !replaced {
-                next.push(Addon { url: u.clone(), manifest: manifest.clone() })
+                next.push(Addon { url: u.clone(), manifest: manifest.clone(), enabled: true })
             }
             save_addons(dir, next)?
             .Ok(addon_installed_rows(next))
@@ -3006,6 +3094,58 @@ pub fn execute(dir: str, action: str, arg1: str, arg2: str) -> Result<Vec<Item>,
             }
             save_addons(dir, next)?
             .Ok(addon_installed_rows(next))
+        } else if act == "toggle" {
+            let target = normalize_url(arg1, true)?
+            let addons = load_addons(dir)
+            let next = Vec.new<Addon>()
+            let found = false
+            for a in move addons {
+                if a.url == target {
+                    let keep_url = a.url
+                    let keep_manifest = a.manifest
+                    let flipped = !a.enabled
+                    next.push(Addon {
+                        url: keep_url,
+                        manifest: keep_manifest,
+                        enabled: flipped,
+                    })
+                    found = true
+                } else {
+                    next.push(a)
+                }
+            }
+            if !found { fail AddonError.InvalidInput }
+            save_addons(dir, next)?
+            .Ok(addon_installed_rows(next))
+        } else if act == "move" {
+            let target = normalize_url(arg1, true)?
+            let direction = std.text.ascii_lower_str(arg2.trim())
+            if direction != "up" && direction != "down" { fail AddonError.InvalidInput }
+            let addons = load_addons(dir)
+            let index = -1i64
+            for i in 0..addons.len() {
+                if addons[i].url == target {
+                    index = i.to_i64()
+                    break
+                }
+            }
+            if index < 0i64 { fail AddonError.InvalidInput }
+            let idx = index.to_u64()
+            if direction == "up" {
+                if idx > 0u64 {
+                    let swapped = addons[idx - 1].clone()
+                    addons[idx - 1] = addons[idx].clone()
+                    addons[idx] = swapped
+                }
+            } else {
+                if idx + 1u64 < addons.len() {
+                    let swapped = addons[idx + 1].clone()
+                    addons[idx + 1] = addons[idx].clone()
+                    addons[idx] = swapped
+                }
+            }
+            save_addons(dir, addons)?
+            .Ok(addon_installed_rows(addons))
         } else if act == "catalog" {
             .Ok(catalog_action(dir, arg1, arg2)?)
         } else if act == "browse" {
@@ -3049,6 +3189,22 @@ pub fn execute_json(dir: str, action: str, arg1: str, arg2: str) -> Result<str, 
         } else if act == "diagnose" || act == "doctor" {
             let rows = diagnose_report(dir)?
             .Ok(std.json.encode(rows))
+        } else if act == "configure-url" || act == "configure_url" {
+            let raw = arg1.trim()
+            if raw.len() == 0 { fail AddonError.InvalidUrl }
+            let lower = std.text.ascii_lower_str(raw)
+            if !lower.starts_with("https://") && !lower.starts_with("http://") { fail AddonError.Unsupported }
+            let normalized = normalize_url(raw, true)?
+            let configurable = if arg2.trim().len() == 0 {
+                true
+            } else {
+                match parse_bool_text(arg2) {
+                    .Some(flag) => flag,
+                    .None => fail AddonError.InvalidInput,
+                }
+            }
+            let url = configure_url(normalized, configurable)
+            .Ok(std.json.encode(url))
         } else if act == "browse" {
             let rows = browse_action(dir, arg1, arg2)?
             .Ok(std.json.encode(rows))
