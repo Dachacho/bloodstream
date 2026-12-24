@@ -1,0 +1,502 @@
+namespace app
+
+// Home is a streaming dashboard: a local Continue Watching shelf followed by
+// add-on catalog shelves. The add-on engine hook is isolated in
+// `HOME_ACTION` / `decode_home_feed`; if it returns nothing the room shows a
+// clean empty state instead of invented catalog data.
+
+pub const HOME_ACTION: str = "home"
+pub const HOME_MAX_SHELVES: u64 = 12
+pub const HOME_MAX_ITEMS: u64 = 80
+pub const HOME_ART_LIMIT: u64 = 36
+pub const SHELF_GAP: f32 = 14.0
+pub const SHELF_MIN_W: f32 = 132.0
+pub const SHELF_MAX_COLS: u64 = 8
+pub const SHELF_POSTER: f32 = 1.5
+pub const SHELF_HEAD: f32 = 8.0
+pub const SHELF_FOOT: f32 = 4.0
+pub const SHELF_TITLE_H: f32 = 32.0
+pub const SHELF_META_H: f32 = 22.0
+
+priv const SHELF_LIFT: ui.motion.Token = ui.motion.Token {
+    enter: ui.motion.Spring { duration: 0.34, bounce: 0.24 },
+    exit: ui.motion.Spring { duration: 0.22, bounce: 0.0 },
+}
+
+pub fn shelf_cols(available: f32) -> u64 {
+    let a: f32 = if std.f32.is_finite(available) && available > 0.0 { available } else { 0.0 }
+    let q: f32 = (a + SHELF_GAP) / (SHELF_MIN_W + SHELF_GAP)
+    let n: u64 = q.to_u64()
+    std.num.clamp(n, 2u64, SHELF_MAX_COLS)
+}
+
+pub fn shelf_width(available: f32, cols: u64) -> f32 {
+    let a: f32 = if std.f32.is_finite(available) && available > 0.0 { available } else { 0.0 }
+    let c: u64 = std.num.max(cols, 1u64)
+    let w: f32 = (a - SHELF_GAP * (c - 1u64).to_f32()) / c.to_f32()
+    if w > 0.0 { w } else { 0.0 }
+}
+
+pub fn shelf_cell_h(w: f32) -> f32 {
+    w * SHELF_POSTER + SHELF_HEAD + SHELF_FOOT + SHELF_TITLE_H + SHELF_META_H
+}
+
+pub fn shelf_page_count(total: u64, cols: u64) -> u64 {
+    let c: u64 = std.num.max(cols, 1u64)
+    if total == 0u64 { return 1u64 }
+    (total + c - 1u64) / c
+}
+
+pub fn shelf_clamp_page(page: u64, total: u64, cols: u64) -> u64 {
+    let count = shelf_page_count(total, cols)
+    if page >= count { count - 1u64 } else { page }
+}
+
+pub fn shelf_page_start(page: u64, total: u64, cols: u64) -> u64 {
+    let c: u64 = std.num.max(cols, 1u64)
+    shelf_clamp_page(page, total, c) * c
+}
+
+pub fn shelf_page_step(page: u64, next: bool, total: u64, cols: u64) -> u64 {
+    let c: u64 = std.num.max(cols, 1u64)
+    let cur = shelf_clamp_page(page, total, c)
+    let count = shelf_page_count(total, c)
+    if next {
+        if cur + 1u64 < count { cur + 1u64 } else { cur }
+    } else if cur > 0u64 { cur - 1u64 } else { 0u64 }
+}
+
+pub fn decode_home_feed(body: str) -> Vec<Shelf> {
+    let clean = body.trim()
+    if clean.is_empty() { return [] }
+    if clean.starts_with("{") {
+        let feed = std.json.decode<HomeFeed>(clean) ?? HomeFeed {}
+        return feed.shelves
+    }
+    if clean.starts_with("[") {
+        let rows: Vec<Shelf> = std.json.decode<Vec<Shelf>>(clean) ?? []
+        return rows
+    }
+    []
+}
+
+pub fn continue_shelf_from_records(records: Vec<Record>) -> Option<Shelf> {
+    let items: Vec<Item> = []
+    for rec in records {
+        if rec.finished { continue }
+        if items.len() >= HOME_MAX_ITEMS { break }
+        let item = std.json.decode<Item>(rec.data) ?? Item {}
+        if item.title.trim().is_empty() { continue }
+        if item.key.trim().is_empty() { item.key = rec.key.clone() }
+        items.push(move item)
+    }
+    if items.is_empty() { return .None }
+    .Some(Shelf {
+        key: "continue",
+        title: "Continue Watching",
+        addon: "",
+        kind: "continue",
+        r#type: "",
+        catalog_id: "",
+        items,
+    })
+}
+
+pub fn assemble_home_shelves(local: Option<Shelf>, feed: Vec<Shelf>) -> Vec<Shelf> {
+    let out: Vec<Shelf> = []
+    if local is .Some(shelf) { out.push(shelf.clone()) }
+    let index: u64 = 0
+    for raw in feed {
+        if out.len() >= HOME_MAX_SHELVES { break }
+        let title = raw.title.trim()
+        if title.is_empty() { continue }
+        if raw.kind == "continue" || raw.key == "continue" { continue }
+        let items: Vec<Item> = []
+        for item in raw.items {
+            if items.len() >= HOME_MAX_ITEMS { break }
+            if item.title.trim().is_empty() { continue }
+            items.push(item.clone())
+        }
+        if items.is_empty() { continue }
+        let key = if raw.key.trim().is_empty() { "shelf-$index" } else { raw.key.trim().clone() }
+        let kind = if raw.kind.trim().is_empty() { "catalog" } else { raw.kind.trim().clone() }
+        out.push(Shelf {
+            key,
+            title: title.clone(),
+            addon: raw.addon.trim().clone(),
+            kind,
+            r#type: raw.r#type.trim().clone(),
+            catalog_id: raw.catalog_id.trim().clone(),
+            items,
+        })
+        index += 1
+    }
+    out
+}
+
+pub fn addon_badges(item: Item) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in item.resources {
+        let r = std.text.ascii_lower_str(raw.trim())
+        if r.is_empty() { continue }
+        let label = if r == "catalog" { "Catalogs" }
+            else if r == "meta" { "Metadata" }
+            else if r == "stream" { "Streams" }
+            else if r == "subtitles" || r == "subtitle" { "Subtitles" }
+            else { raw.trim().clone() }
+        if !out.contains(label) && out.len() < 6u64 { out.push(move label) }
+    }
+    if item.catalog_count > 0u64 && out.len() < 6u64 {
+        let label = if item.catalog_count == 1u64 { "1 catalog" } else { "${item.catalog_count} catalogs" }
+        if !out.contains(label) { out.push(move label) }
+    }
+    for raw in item.types {
+        let t = std.text.ascii_lower_str(raw.trim())
+        if t.is_empty() { continue }
+        let label = if t == "movie" { "Movies" }
+            else if t == "series" { "Series" }
+            else { raw.trim().clone() }
+        if !out.contains(label) && out.len() < 6u64 { out.push(move label) }
+    }
+    out
+}
+
+pub fn addon_health_tone(item: Item) -> u8 {
+    let h = std.text.ascii_lower_str(item.health.trim())
+    if h == "ok" || h == "healthy" || h == "ready" || h == "compatible" { 1u8 }
+    else if h == "warn" || h == "warning" || h == "degraded" || h == "partial" { 2u8 }
+    else if h == "error" || h == "failed" || h == "unhealthy" || h == "offline" { 3u8 }
+    else { 0u8 }
+}
+
+pub fn addon_health_label(item: Item) -> str {
+    let tone = addon_health_tone(item)
+    if tone == 1u8 { return "Compatible" }
+    if tone == 2u8 { return "Check add-on" }
+    if tone == 3u8 { return "Unavailable" }
+    let h = item.health.trim()
+    if h.is_empty() { "Not checked" } else { short(h, 22) }
+}
+
+pub fn shelf_meta(shelf: Shelf) -> str {
+    if shelf.kind == "continue" {
+        if shelf.addon.trim().is_empty() { return "Pick up where you left off" }
+        return "${shelf.addon.trim()}  ·  Resume"
+    }
+    let count = if shelf.items.len() == 1u64 { "1 title" } else { "${shelf.items.len()} titles" }
+    if shelf.addon.trim().is_empty() { return count }
+    "${shelf.addon.trim()}  ·  $count"
+}
+
+pub fn populate_home_cards(mut s: State, records: Vec<Record>) {
+    while s.home.pages.len() < s.home.shelves.len() { s.home.pages.push(0u64) }
+    while s.home.pages.len() > s.home.shelves.len() { let _ = s.home.pages.try_pop() }
+    let shelves = std.mem.replace(mut s.home.shelves, [])
+    let sets: Vec<Vec<Card>> = []
+    for shelf in shelves {
+        let cards: Vec<Card> = []
+        for item in shelf.items {
+            let rec = records.find { row => row.key == item.key }
+            cards.push(saved_card(item, rec))
+        }
+        sets.push(move cards)
+    }
+    s.home.cards = move sets
+    s.home.shelves = move shelves
+}
+
+priv fn home_tint(key: str) -> u64 {
+    let sum: u64 = 0
+    let n = std.num.min(key.len(), 24u64)
+    for i in 0..n { sum += key.byte(i).to_u64() }
+    sum % 4u64
+}
+
+priv fn home_center_text(mut v: ui.View<Msg>, key: str, text: str, size: f32, weight: u8, color: ui.Color) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(size, weight, ui.TextAlign.Center),
+        color: .Some(color),
+    })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+priv fn home_chevron(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    icon: str,
+    enabled: bool,
+    shelf: u64,
+    next: bool,
+    cols: u64,
+) {
+    let style = v.style(ui.Style {
+        corners: .Circle,
+        bg: .Some(if enabled { p.panel } else { p.bg }),
+        hover_bg: .Some(if enabled { p.hover } else { p.bg }),
+        pressed_opacity: .Some(if enabled { 0.65 } else { 1.0 }),
+        border_w: 1.0,
+        border: .Some(if enabled { p.line } else { p.bg }),
+        animate: true,
+    })
+    v.row(key, ui.Box {
+        w: .Fixed(30.0), h: .Fixed(30.0), style, align: .Center, justify: .Center,
+    }) { mut v =>
+        if enabled { v.on_click(.ShelfStep { shelf, next, cols }) }
+        symbol(mut v, icon, 12.0, if enabled { p.ink } else { p.quiet })
+    }
+}
+
+priv fn home_see_all(mut v: ui.View<Msg>, p: Palette, shelf: u64) {
+    let style = v.style(ui.Style {
+        radius: 8.0,
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.hover),
+        pressed_bg: .Some(p.panel),
+        pressed_opacity: .Some(0.65),
+        animate: true,
+    })
+    v.row("see-all", ui.Box {
+        w: .Hug, h: .Fixed(30.0), style, align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0),
+    }) { mut v =>
+        v.on_click(.SeeAll(shelf))
+        label(mut v, "label", "See all", 12.0, ui.FACE_SEMIBOLD, p.quiet)
+        symbol(mut v, "chevron.right", 9.5, p.accent)
+    }
+}
+
+priv fn home_card(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    s: State,
+    item: Item,
+    card: Card,
+    shelf_i: u64,
+    item_i: u64,
+    slot_i: u64,
+    col: u64,
+    cols: u64,
+    w: f32,
+) {
+    let h: f32 = w * SHELF_POSTER
+    let slot_h: f32 = h + SHELF_HEAD + SHELF_FOOT
+    let cell_h: f32 = shelf_cell_h(w)
+    let card_id: ui.Id = v.id_at("card", slot_i)
+    let hot: bool = v.hover_within(card_id)
+    let target: f32 = if hot { 1.0 } else { 0.0 }
+    let lift: f32 = if s.reduced { target } else { v.spring("lift", target, SHELF_LIFT) }
+    let scale: f32 = 1.0 + 0.032 * lift
+    let cw: f32 = w * scale
+    let ch: f32 = h * scale
+    let top: f32 = std.num.max(0.0, SHELF_HEAD - 4.0 * lift - (ch - h) * 0.5)
+    let rim_a: f32 = (if p.light { 0.10 } else { 0.22 }) * lift
+    let shadow_a: f32 = (if p.light { 0.10 } else { 0.30 }) * (0.30 + 0.70 * lift)
+    let cover_style = v.style(ui.Style {
+        radius: 8.0,
+        clip_children: true,
+        border_w: 1.0,
+        border: .Some(ui.Color.with_alpha(p.ink, rim_a)),
+        bg: .Some(p.panel),
+        hover_opacity: .Some(1.0),
+        pressed_opacity: .Some(0.78),
+        pressed_border: .Some(ui.Color.with_alpha(p.accent, 0.45)),
+        shadow_blur: 3.0 + 20.0 * lift,
+        shadow_dy: 2.0 + 10.0 * lift,
+        shadow_alpha: shadow_a,
+        animate: !s.reduced,
+        fade_enter: !s.reduced,
+        enter_dy: if s.reduced { 0.0 } else { 5.0 },
+    })
+    let lane: ui.Justify = if col == 0u64 { .Start }
+        else if cols > 1u64 && col == cols - 1u64 { .End }
+        else { .Center }
+    v.stack_at("card", slot_i, ui.Box {
+        w: .Fixed(w), h: .Fixed(cell_h), pad: ui.Insets { top: 0.0 },
+    }) { mut v =>
+        v.col("sheet", ui.Box { w: .Fixed(w), h: .Fixed(cell_h), gap: 0.0 }) { mut v =>
+            v.row("stage", ui.Box {
+                w: .Fixed(w), h: .Fixed(slot_h), justify: lane, align: .Start, gap: 0.0,
+                pad: ui.Insets { left: 0.0, top: top, right: 0.0, bottom: 0.0 },
+            }) { mut v =>
+                v.stack("cover", ui.Box { w: .Fixed(cw), h: .Fixed(ch), style: cover_style }) { mut v =>
+                    v.on_click(.ShelfItem { shelf: shelf_i, item: item_i })
+                    if card.image.raw != 0u64 {
+                        v.row("art", ui.Box { w: .Fixed(cw), h: .Fixed(ch), justify: .Center, align: .Center, gap: 0.0 }) { mut v =>
+                            v.image("poster", ui.Size { w: cw, h: ch }, card.image)
+                        }
+                    } else {
+                        let tint: f32 = 0.10 + 0.05 * home_tint(item.key).to_f32()
+                        let top_c: ui.Color = ui.Color.mix_srgb(p.panel, p.hover, 0.20)
+                        let low_c: ui.Color = ui.Color.mix_srgb(p.panel, p.accent, tint)
+                        let fallback = v.style(ui.Style {
+                            bg: .Some(top_c),
+                            gradient: .Some(ui.Gradient { from: top_c, to: low_c, vertical: true }),
+                        })
+                        v.col("fallback", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: fallback }) { mut v =>
+                            symbol(mut v, if item.r#type == "series" { "tv" } else { "film" }, 26.0, ui.Color.with_alpha(p.ink, if p.light { 0.38 } else { 0.42 }))
+                        }
+                    }
+                    if card.percent > 0u64 && card.percent < 100u64 {
+                        v.col("progress", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                            let pct: f32 = card.percent.to_f32() / 100.0
+                            let track_style = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(ui.Color.srgb(8, 8, 9, 1.0), 0.72)) })
+                            v.row("track", ui.Box { w: .Fill, h: .Fixed(4.0), gap: 0.0, style: track_style }) { mut v =>
+                                let fill_style = v.style(ui.Style { bg: .Some(p.accent) })
+                                v.rect("fill", ui.Box { w: .Fixed(cw * pct), h: .Fixed(4.0), style: fill_style })
+                            }
+                        }
+                    }
+                }
+            }
+            v.spacer("tg", .Fill, .Fixed(6.0))
+            let title_style = v.style(ui.Style {
+                font: face(if w < 142.0 { 12.5 } else { 13.5 }, ui.FACE_SEMIBOLD),
+                color: .Some(p.ink),
+                clip_children: true,
+            })
+            v.text_box("name", short(item.title, gallery_title_chars(w)), .Fill, .Fixed(30.0), title_style)
+            v.on_click(.ShelfItem { shelf: shelf_i, item: item_i })
+            let caption = gallery_caption(item, card)
+            let meta_style = v.style(ui.Style {
+                font: face(11.0, ui.FACE_MEDIUM),
+                color: .Some(p.quiet),
+                clip_children: true,
+            })
+            v.text_box("caption", short(caption, gallery_caption_chars(w)), .Fill, .Fixed(18.0), meta_style)
+            v.on_click(.ShelfItem { shelf: shelf_i, item: item_i })
+        }
+    }
+}
+
+priv fn home_shelf(mut v: ui.View<Msg>, p: Palette, s: State, si: u64, shelf: Shelf, available: f32) {
+    let cols: u64 = shelf_cols(available)
+    let w: f32 = shelf_width(available, cols)
+    let total: u64 = shelf.items.len()
+    let raw_page: u64 = if si < s.home.pages.len() { s.home.pages[si] } else { 0u64 }
+    let page: u64 = shelf_clamp_page(raw_page, total, cols)
+    let start: u64 = shelf_page_start(page, total, cols)
+    let count: u64 = if start < total { std.num.min(cols, total - start) } else { 0u64 }
+    let pages: u64 = shelf_page_count(total, cols)
+    v.col_ix(si, ui.Box {
+        w: .Fixed(available), gap: 10.0, pad: ui.Insets { bottom: 2.0 },
+    }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.col("titles", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                let title_st = v.style(ui.Style {
+                    font: face(20.0, ui.FACE_BOLD), color: .Some(p.ink), clip_children: true,
+                })
+                v.text_box("title", short(shelf.title, 42), .Fill, .Hug, title_st)
+                let meta_st = v.style(ui.Style {
+                    font: face(11.5, ui.FACE_MEDIUM), color: .Some(p.quiet), clip_children: true,
+                })
+                v.text_box("meta", short(shelf_meta(shelf), 58), .Fill, .Hug, meta_st)
+            }
+            v.row("controls", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                if pages > 1u64 {
+                    home_chevron(mut v, p, "prev", "chevron.left", page > 0u64, si, false, cols)
+                    label(mut v, "page", "${page + 1}/$pages", 11.5, ui.FACE_SEMIBOLD, p.quiet)
+                    home_chevron(mut v, p, "next", "chevron.right", page + 1u64 < pages, si, true, cols)
+                }
+                home_see_all(mut v, p, si)
+            }
+        }
+        v.row("rail", ui.Box {
+            w: .Fill, align: .Start, gap: SHELF_GAP,
+            pad: ui.Insets { top: SHELF_HEAD },
+        }) { mut v =>
+            if count == 0u64 {
+                let st = v.style(ui.Style {
+                    font: face(12.5, ui.FACE_MEDIUM), color: .Some(p.quiet),
+                })
+                v.text_box("none", "Nothing on this shelf yet.", .Fill, .Fixed(40.0), st)
+            }
+            for slot in 0..count {
+                let item_i: u64 = start + slot
+                let card: Card = if si < s.home.cards.len() && item_i < s.home.cards[si].len() {
+                    s.home.cards[si][item_i].clone()
+                } else { Card {} }
+                home_card(mut v, p, s, shelf.items[item_i], card, si, item_i, slot, slot, cols, w)
+            }
+        }
+    }
+}
+
+priv fn home_footer(mut v: ui.View<Msg>, p: Palette) {
+    let card = v.style(ui.Style {
+        radius: 12.0, bg: .Some(p.side), border_w: 1.0, border: .Some(p.line),
+    })
+    v.row("home-foot", ui.Box {
+        w: .Fill, style: card, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 12.0),
+    }) { mut v =>
+        symbol(mut v, "puzzlepiece.extension", 15.0, p.accent)
+        v.col("copy", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            label(mut v, "title", "Shelves come from your add-ons", 13.0, ui.FACE_SEMIBOLD, p.ink)
+            label(mut v, "detail", "Install a catalog add-on to shape what appears on Home.", 12.0, ui.FACE_REGULAR, p.quiet)
+        }
+        button(mut v, p, "manage", "Manage add-ons", false, .Navigate("addons"))
+    }
+}
+
+priv fn home_empty(mut v: ui.View<Msg>, p: Palette, available: f32) {
+    let width: f32 = std.num.min(std.num.max(available, 280.0), 540.0)
+    let well = v.style(ui.Style {
+        radius: 18.0, bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line),
+    })
+    v.col("home-empty", ui.Box { w: .Fixed(available), align: .Center, pad: ui.Insets.xy(0.0, 32.0) }) { mut v =>
+        v.col("inner", ui.Box { w: .Fixed(width), align: .Center, gap: 10.0 }) { mut v =>
+            v.row("mark", ui.Box {
+                w: .Fixed(56.0), h: .Fixed(56.0), style: well, align: .Center, justify: .Center,
+            }) { mut v =>
+                symbol(mut v, "sparkles", 23.0, p.accent)
+            }
+            v.spacer("gap", .Fill, .Fixed(4.0))
+            home_center_text(mut v, "eyebrow", "HOME", 10.5, ui.FACE_BOLD, p.accent)
+            home_center_text(mut v, "title", "Your streaming home starts here", 22.0, ui.FACE_BOLD, p.ink)
+            home_center_text(mut v, "body",
+                "Install an add-on to bring catalogs, movies and series to this screen. Continue Watching appears here automatically once you start watching.",
+                13.5, ui.FACE_REGULAR, p.quiet)
+            v.row("actions", ui.Box { w: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                button(mut v, p, "addons", "Browse add-ons", true, .Navigate("addons"))
+                button(mut v, p, "movies", "Browse movies", false, .Navigate("movie"))
+            }
+        }
+    }
+}
+
+pub fn home_room(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
+    v.col("home-room", ui.Box {
+        w: .Fixed(available), gap: 26.0, pad: ui.Insets { top: 4.0 },
+    }) { mut v =>
+        if s.home.shelves.is_empty() {
+            home_empty(mut v, p, available)
+        } else {
+            for si in 0..s.home.shelves.len() {
+                home_shelf(mut v, p, s, si, s.home.shelves[si], available)
+            }
+            home_footer(mut v, p)
+        }
+    }
+}
+
+pub fn home_loading(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
+    let cols: u64 = shelf_cols(available)
+    let w: f32 = shelf_width(available, cols)
+    v.col("home-loading", ui.Box { w: .Fixed(available), gap: 26.0 }) { mut v =>
+        for block in 0..2u64 {
+            v.col_ix(block, ui.Box { gap: 10.0 }) { mut v =>
+                let bar = v.style(ui.Style { radius: 5.0, bg: .Some(p.panel) })
+                v.rect("title", ui.Box {
+                    w: .Fixed(std.num.min(220.0, available * 0.38)), h: .Fixed(16.0), style: bar,
+                })
+                v.row("rail", ui.Box {
+                    w: .Fill, align: .Start, gap: SHELF_GAP,
+                    pad: ui.Insets { top: SHELF_HEAD },
+                }) { mut v =>
+                    for slot in 0..cols {
+                        gallery_skeleton_cell(mut v, p, s, slot + block * cols, cols, w)
+                    }
+                }
+            }
+        }
+    }
+}

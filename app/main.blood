@@ -16,7 +16,7 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
     let changed = !s.pending.is_empty()
     let pending: Vec<Msg> = std.mem.replace(mut s.pending, [])
     for event in move pending {
-        if event is .Theme | .Autoplay | .Quality | .Motion {
+        if event is .Theme | .Autoplay | .Quality | .Motion | .Safety | .CacheLimit {
             let theme = event is .Theme
             act(mut s, mut rt, mut sh, move event)
             if theme { let _ = sh.set_theme(if s.prefs.light { .Light } else { .Dark }) }
@@ -29,23 +29,48 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
         if !child_running(rt.fetch) {
             s.loading = false
             changed = true
-            let parsed = try std.json.decode<Vec<Item>>(rt.response)
-            rt.response = ""
-            match move parsed {
-                .Ok(items) => {
-                    s.page.items = move items
-                    if s.page.route == "streams" { rank(mut s.page.items, s.prefs.quality) }
-                    if catalog(s.page.route) && s.page.personalized {
-                        s.page.personalized = personalize(mut s.page.items, library_list(rt.db, "all", ""))
+            if s.page.route == "home" {
+                // Real Home data comes from the add-on engine `home` action and
+                // the local Continue Watching records. If the helper does not
+                // implement `home` yet (or returns nothing), degrade to the
+                // local shelf or the empty state rather than showing an error.
+                let feed = if child_failed(rt.fetch) { Vec.new<Shelf>() } else { decode_home_feed(rt.response) }
+                rt.response = ""
+                let local = continue_shelf_from_records(library_list(rt.db, "continue", ""))
+                s.home.shelves = assemble_home_shelves(local, feed)
+                s.home.pages.clear()
+                while s.home.pages.len() < s.home.shelves.len() { s.home.pages.push(0u64) }
+                s.home.loaded = true
+                s.error = ""
+                refresh_cache_budget(mut s, rt)
+                show(mut s, mut rt, mut sh)
+            } else {
+                let parsed = try std.json.decode<Vec<Item>>(rt.response)
+                rt.response = ""
+                match move parsed {
+                    .Ok(items) => {
+                        s.page.items = move items
+                        if s.page.route == "streams" {
+                            let before = s.page.items.len()
+                            let raw = std.mem.replace(mut s.page.items, [])
+                            s.page.items = rank_streams(mut raw, rank_prefs(s.prefs))
+                            if before > 0 && s.page.items.is_empty() && s.error.is_empty() {
+                                s.error = "All sources were filtered out. Change Stream safety in Settings or try another add-on."
+                            }
+                        }
+                        if catalog(s.page.route) && s.page.personalized {
+                            s.page.personalized = personalize(mut s.page.items, library_list(rt.db, "all", ""))
+                        }
                     }
+                    .Err(_) => s.error = "Couldn’t load results. Check your connection and add-ons."
                 }
-                .Err(_) => s.error = "Couldn’t load results. Check your connection and add-ons."
-            }
-            if child_failed(rt.fetch) { s.error = "Request failed (${rt.fetch.exit_code}, ${rt.fetch.signal}). Check the connection or manifest URL." }
-            show(mut s, mut rt, mut sh)
-            if rt.auto_next && s.page.route == "streams" {
-                rt.auto_next = false
-                if !s.page.items.is_empty() && s.error.is_empty() { select_item(mut s, mut rt, mut sh, 0) }
+                if child_failed(rt.fetch) { s.error = "Request failed (${rt.fetch.exit_code}, ${rt.fetch.signal}). Check the connection or manifest URL." }
+                refresh_cache_budget(mut s, rt)
+                show(mut s, mut rt, mut sh)
+                if rt.auto_next && s.page.route == "streams" {
+                    rt.auto_next = false
+                    if !s.page.items.is_empty() && s.error.is_empty() { select_item(mut s, mut rt, mut sh, 0) }
+                }
             }
         }
     }
@@ -82,6 +107,9 @@ priv fn updates(mut s: State, mut rt: Runtime, mut sh: ui.Window) -> bool needs 
                 rt.auto_next = true
                 reload(mut s, mut rt, mut sh)
             } else if is_library(s.page.route) { reload(mut s, mut rt, mut sh) }
+            // The player process has exited; enforce the cache budget now that
+            // no torrent files are open (and refresh Settings usage).
+            refresh_cache_budget(mut s, rt)
         }
     }
     changed
@@ -101,6 +129,7 @@ priv fn run(mut rt: Runtime, capture: str, route: str, select: Option<u64>) -> u
     if sh.font(ui.FACE_USER, "AvenirNextCondensed-Heavy", 0) { s.display_face = ui.FACE_USER }
     s.reduced = s.prefs.reduce_motion || !capture.is_empty()
     scene.prefer(if s.reduced { .Instant } else { .Full })
+    refresh_cache_budget(mut s, rt)
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     navigate(mut s, mut rt, mut sh, route)
     let start_time = std.sys.Clock.now()
@@ -154,7 +183,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "--preview" { return preview() }
         let capture = if args.len() >= 2 && args[0] == "--capture" { args[1].clone() } else { "" }
-        let route = if !capture.is_empty() && args.len() >= 3 { args[2].clone() } else { "movie" }
+        let route = if !capture.is_empty() && args.len() >= 3 { args[2].clone() } else { "home" }
         let select: Option<u64> = if !capture.is_empty() && args.len() >= 4 {
             try { std.Option.Some(std.num.parse_u64(args[3].trim())?) } catch {
                 std.Overflow { .. } | std.Malformed { .. } => .None,

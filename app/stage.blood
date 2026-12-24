@@ -92,6 +92,17 @@ priv fn receive_art(mut s: State, mut rt: Runtime, mut sh: ui.Window, wide: bool
             if i != s.page.feature { continue }
             s.animate_until = s.now_ms + 1450
         } else {
+            if s.page.route == "home" {
+                if i >= s.home.art_slots.len() { continue }
+                let slot = s.home.art_slots[i]
+                if slot.shelf >= s.home.cards.len() || slot.index >= s.home.cards[slot.shelf].len() { continue }
+                if s.home.cards[slot.shelf][slot.index].image.raw != 0 { continue }
+                s.home.cards[slot.shelf][slot.index].image = sh.upload_image(data.view_of(), 320, 480)
+                s.home.cards[slot.shelf][slot.index].arrived_ms = s.elapsed_ms
+                s.animate_until = std.num.max(s.animate_until, s.now_ms + 820)
+                changed = true
+                continue
+            }
             if i >= s.cards.len() || s.cards[i].image.raw != 0 { continue }
             s.cards[i].image = sh.upload_image(data.view_of(), 320, 480)
             s.cards[i].arrived_ms = s.elapsed_ms

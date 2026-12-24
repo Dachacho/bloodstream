@@ -1,0 +1,359 @@
+namespace app
+
+/// A disk-usage snapshot for a Bloodstream cache root.
+///
+/// Counts only cache-owned data: regular `*.rgba` files directly inside `Posters/` and
+/// `Backdrops/`, and regular files anywhere beneath `Torrents/<infohash>/` directories whose
+/// names are 40 or 64 lowercase hex characters. Symlinks and unrelated entries are ignored.
+@derive(Copy, std.Eq, std.Show)
+pub struct CacheUsage {
+    pub posters_bytes: u64 = 0
+    pub backdrops_bytes: u64 = 0
+    pub torrents_bytes: u64 = 0
+    pub total_bytes: u64 = 0
+    pub poster_files: u64 = 0
+    pub backdrop_files: u64 = 0
+    pub torrent_dirs: u64 = 0
+}
+
+/// What `enforce_budget` removed from the cache.
+///
+/// `freed_bytes` counts bytes in entries that were successfully removed; `remaining_bytes` is
+/// recomputed from disk after eviction and can still exceed the budget when protected or
+/// unrelated entries fill it.
+@derive(Copy, std.Eq, std.Show)
+pub struct EvictionReport {
+    pub freed_bytes: u64 = 0
+    pub evicted_torrents: u64 = 0
+    pub evicted_art: u64 = 0
+    pub remaining_bytes: u64 = 0
+}
+
+/// Recency key for a cache-owned entry. `std.sys.Stat` exposes `modified` (mtime) but not atime,
+/// so LRU order uses the monotonic-enough modification time from `lstat` in nanoseconds. This is
+/// pure Blood, follows no symlinks, and works on any `std.sys.Fs` layer. Ties keep collection
+/// order (torrent directories then posters then backdrops).
+priv struct Candidate {
+    path: str
+    modified: i64
+    size: u64
+    torrent: bool
+}
+
+@derive(Copy)
+priv struct ArtStats {
+    bytes: u64 = 0
+    files: u64 = 0
+}
+
+@derive(Copy)
+priv struct TorrentStats {
+    bytes: u64 = 0
+    dirs: u64 = 0
+}
+
+/// Returns disk usage for the cache-owned entries under `root`.
+///
+/// `root` must be an absolute, clean path ending in `/Library/Caches/Bloodstream` and every
+/// directory from `/` to `root` must be a real directory (no symlinks). An invalid root, a
+/// missing root, or missing `Posters`/`Backdrops`/`Torrents` directories simply contribute zero
+/// bytes. Symlinks inside the cache are never followed and are not counted.
+pub fn cache_usage(root: str) -> CacheUsage needs { std.sys.Fs } {
+    let usage = CacheUsage {}
+    if !valid_root(root) { return usage }
+    let posters = art_usage("$root/Posters")
+    let backdrops = art_usage("$root/Backdrops")
+    let torrents = torrent_usage("$root/Torrents")
+    usage.posters_bytes = posters.bytes
+    usage.poster_files = posters.files
+    usage.backdrops_bytes = backdrops.bytes
+    usage.backdrop_files = backdrops.files
+    usage.torrents_bytes = torrents.bytes
+    usage.torrent_dirs = torrents.dirs
+    usage.total_bytes = posters.bytes + backdrops.bytes + torrents.bytes
+    return usage
+}
+
+/// Evicts least-recently-modified cache entries until `total_bytes <= max_bytes`.
+///
+/// - `max_bytes == 0` means "no limit": nothing is evicted. This makes 0 a safe settings default.
+/// - Torrents are evicted as whole infohash directories; art is evicted one `*.rgba` file at a
+///   time. Candidates across both kinds are ordered oldest modification time first.
+/// - Every hash in `protect_hashes` (40- or 64-character lowercase hex) is never evicted, even if
+///   that leaves the cache over budget.
+/// - Invalid roots, missing directories, symlinked cache entries, and entries that fail to remove
+///   are skipped safely. Unrelated files and directories are always preserved.
+/// - Recency uses `lstat().modified` (mtime) because `std.sys.Fs`/`std.sys.Stat` does not expose
+///   atime; no helper process or shell is used.
+pub fn enforce_budget(root: str, max_bytes: u64, protect_hashes: Vec<str>) -> EvictionReport needs { std.sys.Fs } {
+    let report = EvictionReport {}
+    if !valid_root(root) { return report }
+    let before = cache_usage(root)
+    if max_bytes == 0 || before.total_bytes <= max_bytes {
+        report.remaining_bytes = before.total_bytes
+        return report
+    }
+
+    let candidates: Vec<Candidate> = []
+    collect_torrents(root, mut candidates, protect_hashes)
+    collect_art("$root/Posters", mut candidates)
+    collect_art("$root/Backdrops", mut candidates)
+    candidates.sort_by_key { c => c.modified }
+
+    let remaining = before.total_bytes
+    for c in candidates {
+        if remaining <= max_bytes { break }
+        if c.torrent {
+            let st = lstat_optional(c.path)
+            match st {
+                .Some(meta) => {
+                    if meta.kind != .Dir { continue }
+                    let removed = try std.sys.Fs.remove_tree(c.path)
+                    match removed {
+                        .Ok(_) => {
+                            report.freed_bytes += c.size
+                            report.evicted_torrents += 1
+                            if remaining >= c.size { remaining -= c.size } else { remaining = 0 }
+                        }
+                        .Err(_) => { remaining = cache_usage(root).total_bytes }
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            let st = lstat_optional(c.path)
+            match st {
+                .Some(meta) => {
+                    if meta.kind != .File { continue }
+                    let removed = try std.sys.Fs.remove(c.path)
+                    match removed {
+                        .Ok(_) => {
+                            report.freed_bytes += c.size
+                            report.evicted_art += 1
+                            if remaining >= c.size { remaining -= c.size } else { remaining = 0 }
+                        }
+                        .Err(_) => { remaining = cache_usage(root).total_bytes }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    report.remaining_bytes = cache_usage(root).total_bytes
+    return report
+}
+
+/// Formats `bytes` with binary units and one decimal place above bytes, e.g. `"0 B"`,
+/// `"1023 B"`, `"1.0 KiB"`, `"1.5 MiB"`, `"2.3 GiB"`.
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let scale: u64 = 1024
+    let index: u64 = 0
+    while index < 5 && bytes / scale >= 1024 {
+        scale *= 1024
+        index += 1
+    }
+    let whole = bytes / scale
+    let remainder = bytes % scale
+    // scale <= 2^60 and remainder < scale, so remainder * 10 never overflows u64.
+    let tenths = (remainder * 10) / scale
+    return "$whole.$tenths ${units[index]}"
+}
+
+/// Rejects unsafe cache roots: must be absolute, clean, end in the app cache suffix, and have a
+/// symlink-free all-directory chain. Mirrors `cache.blood`'s path rules.
+priv fn valid_root(root: str) -> bool needs { std.sys.Fs } {
+    let suffix = "/Library/Caches/Bloodstream"
+    if !root.starts_with("/") || !root.ends_with(suffix) || root.len() <= suffix.len() { return false }
+    if root.contains("//") { return false }
+    for part in root.split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    let path = ""
+    for part in root.split("/") {
+        if part.is_empty() { continue }
+        if path.is_empty() { path = "/$part" } else { path = "$path/$part" }
+        match lstat_optional(path) {
+            .Some(meta) => { if meta.kind != .Dir { return false } }
+            .None => { return false }
+        }
+    }
+    return path == root
+}
+
+priv fn lstat_optional(path: str) -> std.Option<std.sys.Stat> needs { std.sys.Fs } {
+    let result = try std.sys.Fs.lstat(path)
+    match result {
+        .Ok(meta) => { return std.Option.Some(meta) }
+        .Err(_) => { return std.Option.None }
+    }
+}
+
+/// A torrent directory name is exactly 40 or 64 lowercase hexadecimal characters.
+priv fn is_infohash(name: str) -> bool {
+    if name.len() != 40 && name.len() != 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let digit = c >= 48 && c <= 57
+        let lower = c >= 97 && c <= 102
+        if !digit && !lower { return false }
+    }
+    return true
+}
+
+/// Sums direct regular `*.rgba` files in an art directory. Symlinks (including a symlinked
+/// directory itself), subdirectories, and non-`.rgba` files are ignored.
+priv fn art_usage(dir: str) -> ArtStats needs { std.sys.Fs } {
+    let stats = ArtStats {}
+    match lstat_optional(dir) {
+        .Some(meta) => { if meta.kind != .Dir { return stats } }
+        .None => { return stats }
+    }
+    let listed = try std.sys.Fs.list(dir)
+    match listed {
+        .Ok(items) => {
+            for item in items {
+                if !item.name.ends_with(".rgba") { continue }
+                let path = "$dir/${item.name}"
+                match lstat_optional(path) {
+                    .Some(meta) => {
+                        if meta.kind == .File {
+                            stats.bytes += meta.len
+                            stats.files += 1
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    return stats
+}
+
+/// Sums valid infohash directories and their recursively contained regular files.
+priv fn torrent_usage(dir: str) -> TorrentStats needs { std.sys.Fs } {
+    let stats = TorrentStats {}
+    match lstat_optional(dir) {
+        .Some(meta) => { if meta.kind != .Dir { return stats } }
+        .None => { return stats }
+    }
+    let listed = try std.sys.Fs.list(dir)
+    match listed {
+        .Ok(items) => {
+            for item in items {
+                if !is_infohash(item.name) { continue }
+                let path = "$dir/${item.name}"
+                match lstat_optional(path) {
+                    .Some(meta) => {
+                        if meta.kind == .Dir {
+                            stats.bytes += tree_bytes(path)
+                            stats.dirs += 1
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    return stats
+}
+
+/// Iterative, lstat-only recursive sum of regular files beneath `dir`. Symlinks and special
+/// entries are skipped, never followed. Unreadable subtrees contribute zero.
+priv fn tree_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    let stack: Vec<str> = [dir.clone()]
+    while !stack.is_empty() {
+        let popped = try stack.pop()
+        match popped {
+            .Ok(current) => {
+                let listed = try std.sys.Fs.list(current)
+                match listed {
+                    .Ok(items) => {
+                        for item in items {
+                            let child = "$current/${item.name}"
+                            match lstat_optional(child) {
+                                .Some(meta) => {
+                                    if meta.kind == .File {
+                                        total += meta.len
+                                    } else if meta.kind == .Dir {
+                                        stack.push(child)
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => { break }
+        }
+    }
+    return total
+}
+
+priv fn collect_torrents(root: str, mut out: Vec<Candidate>, protected_hashes: Vec<str>) needs { std.sys.Fs } {
+    let dir = "$root/Torrents"
+    match lstat_optional(dir) {
+        .Some(meta) => { if meta.kind != .Dir { return } }
+        .None => { return }
+    }
+    let listed = try std.sys.Fs.list(dir)
+    match listed {
+        .Ok(items) => {
+            for item in items {
+                if !is_infohash(item.name) { continue }
+                if protected_hashes.contains(item.name.clone()) { continue }
+                let path = "$dir/${item.name}"
+                match lstat_optional(path) {
+                    .Some(meta) => {
+                        if meta.kind == .Dir {
+                            out.push(Candidate {
+                                path: path.clone()
+                                modified: meta.modified.ns
+                                size: tree_bytes(path)
+                                torrent: true
+                            })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn collect_art(dir: str, mut out: Vec<Candidate>) needs { std.sys.Fs } {
+    match lstat_optional(dir) {
+        .Some(meta) => { if meta.kind != .Dir { return } }
+        .None => { return }
+    }
+    let listed = try std.sys.Fs.list(dir)
+    match listed {
+        .Ok(items) => {
+            for item in items {
+                if !item.name.ends_with(".rgba") { continue }
+                let path = "$dir/${item.name}"
+                match lstat_optional(path) {
+                    .Some(meta) => {
+                        if meta.kind == .File {
+                            out.push(Candidate {
+                                path: path.clone()
+                                modified: meta.modified.ns
+                                size: meta.len
+                                torrent: false
+                            })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}

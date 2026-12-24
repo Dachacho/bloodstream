@@ -16,6 +16,17 @@ pub struct Item {
     backdrop: str = ""
     runtime: str = ""
     rating: str = ""
+    seeds: i64 = -1
+    peers: i64 = -1
+    size_bytes: u64 = 0
+    filename: str = ""
+    cached: bool = false
+    version: str = ""
+    resources: Vec<str> = []
+    types: Vec<str> = []
+    catalog_count: u64 = 0
+    health: str = ""
+    health_detail: str = ""
 }
 
 @derive(std.Json)
@@ -38,21 +49,111 @@ pub enum AddonError {
     Io,
 }
 
+priv struct ResourceEntry {
+    name: str
+    types: Vec<str>
+    id_prefixes: Vec<str>
+}
+
+priv struct ExtraEntry {
+    name: str
+    is_required: bool
+    options: Vec<str>
+}
+
 priv struct CatalogEntry {
     r#type: str
     id: str
+    name: str
+    genres: Vec<str>
     supports_search: bool
     requires_extra: bool
+    extras: Vec<ExtraEntry>
+    extra_supported: Vec<str>
+    extra_required: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CatalogExtra {
+    pub name: str = ""
+    pub is_required: bool = false
+    pub options: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CatalogInfo {
+    pub addon_id: str = ""
+    pub addon_name: str = ""
+    pub addon_url: str = ""
+    pub r#type: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    pub genres: Vec<str> = []
+    pub search: bool = false
+    pub genre: bool = false
+    pub required_extras: Vec<str> = []
+    pub other_extras: Vec<str> = []
+    pub extras: Vec<CatalogExtra> = []
+    pub extra_supported: Vec<str> = []
+    pub extra_required: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct HomeShelf {
+    key: str = ""
+    title: str = ""
+    addon: str = ""
+    kind: str = ""
+    r#type: str = ""
+    catalog_id: str = ""
+    items: Vec<Item> = []
+}
+
+@derive(std.Json)
+priv struct HomeFeed {
+    shelves: Vec<HomeShelf> = []
+}
+
+@derive(std.Json)
+priv struct HomeBrowseRequest {
+    addon: str = ""
+    catalog: str = ""
+}
+
+@derive(std.Json)
+pub struct ResourceInfo {
+    pub name: str = ""
+    pub types: Vec<str> = []
+    pub id_prefixes: Vec<str> = []
+    pub supported: bool = true
+}
+
+@derive(std.Json)
+pub struct AddonDiagnosis {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub url: str = ""
+    pub ok: bool = true
+    pub warnings: Vec<str> = []
+    pub missing_resources: Vec<str> = []
+    pub resources: Vec<ResourceInfo> = []
+    pub types: Vec<str> = []
+    pub id_prefixes: Vec<str> = []
+    pub catalog_count: u64 = 0
 }
 
 priv struct Manifest {
     id: str
     name: str
     description: str
+    version: str
     resources: Vec<str>
+    resource_defs: Vec<ResourceEntry>
     types: Vec<str>
     id_prefixes: Vec<str>
     catalogs: Vec<CatalogEntry>
+    parse_warnings: Vec<str>
     raw: str
 }
 
@@ -212,6 +313,68 @@ priv fn obj_strings(v: std.json.Value, key: str) -> Vec<str> {
         .None => {}
     }
     out
+}
+
+priv fn obj_lower_strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for s in obj_strings(v, key) {
+        let clean = std.text.ascii_lower_str(s.trim())
+        if clean.len() > 0 { out.push(clean) }
+    }
+    out
+}
+
+priv fn obj_trimmed_strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for s in obj_strings(v, key) {
+        let clean = s.trim()
+        if clean.len() > 0 { out.push(clean.clone()) }
+    }
+    out
+}
+
+priv fn parse_i64_opt(raw: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(raw)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn parse_u64_opt(raw: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(raw)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn parse_i64_value(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => parse_i64_opt(value.text.trim()),
+        .Str { value } => parse_i64_opt(value.trim()),
+        _ => .None,
+    }
+}
+
+priv fn parse_u64_value(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => parse_u64_opt(value.text.trim()),
+        .Str { value } => parse_u64_opt(value.trim()),
+        _ => .None,
+    }
+}
+
+priv fn parse_bool_value(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        .Number { value } => {
+            let n = parse_i64_opt(value.text.trim())
+            match n {
+                .Some(x) => .Some(x != 0i64),
+                .None => .None,
+            }
+        },
+        .Str { value } => {
+            let t = std.text.ascii_lower_str(value.trim())
+            if t == "true" || t == "1" || t == "yes" || t == "on" || t == "cached" { return .Some(true) }
+            if t == "false" || t == "0" || t == "no" || t == "off" || t == "uncached" || t == "none" { return .Some(false) }
+            .None
+        },
+        _ => .None,
+    }
 }
 
 // ---- URL helpers ----
@@ -401,6 +564,55 @@ priv fn meta_year(v: std.json.Value) -> str {
     ""
 }
 
+priv fn parse_extra_entry(ex: std.json.Value) -> Option<ExtraEntry> {
+    if !v_is_object(ex) { return .None }
+    let name = obj_text(ex, "name").trim()
+    if name.len() == 0 { return .None }
+    let required = match v_get(ex, "isRequired") {
+        .Some(rq) => parse_bool_value(rq) ?? false,
+        .None => false,
+    }
+    let options = Vec.new<str>()
+    match v_get(ex, "options") {
+        .Some(ov) => match v_list(ov) {
+            .Some(items) => {
+                for option in items {
+                    match option {
+                        .Str { value } => options.push(value.clone()),
+                        .Number { value } => options.push(value.text.clone()),
+                        .Object { .. } => {
+                            let label = obj_text(option, "value").trim()
+                            if label.len() > 0 {
+                                options.push(label)
+                            } else {
+                                let by_name = obj_text(option, "name").trim()
+                                if by_name.len() > 0 {
+                                    options.push(by_name)
+                                } else {
+                                    let by_id = obj_text(option, "id").trim()
+                                    if by_id.len() > 0 { options.push(by_id) }
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    .Some(ExtraEntry { name: name, is_required: required, options: options })
+}
+
+priv fn extra_entry_exists(extras: Vec<ExtraEntry>, name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name.trim())
+    for ex in extras {
+        if std.text.ascii_lower_str(ex.name.trim()) == lower { return true }
+    }
+    false
+}
+
 priv fn parse_manifest(body: str) -> Option<Manifest> {
     let root = match decode_json(body) {
         .Some(v) => v,
@@ -412,19 +624,38 @@ priv fn parse_manifest(body: str) -> Option<Manifest> {
     if id.len() == 0 || name.len() == 0 { return .None }
 
     let resources = Vec.new<str>()
+    let resource_defs = Vec.new<ResourceEntry>()
+    let parse_warnings = Vec.new<str>()
     match v_get(root, "resources") {
         .Some(rv) => match v_list(rv) {
             .Some(items) => {
                 for item in items {
                     match item {
                         .Str { value } => {
-                            if value.len() > 0 { resources.push(value.clone()) }
+                            let res_name = std.text.ascii_lower_str(value.trim())
+                            if res_name.len() > 0 {
+                                resources.push(res_name.clone())
+                                resource_defs.push(ResourceEntry { name: res_name, types: [], id_prefixes: [] })
+                            } else {
+                                parse_warnings.push("ignored empty resource entry")
+                            }
                         },
                         .Object { .. } => {
-                            let name_s = obj_text(item, "name").trim()
-                            if name_s.len() > 0 { resources.push(name_s.clone()) }
+                            let res_name = std.text.ascii_lower_str(obj_text(item, "name").trim())
+                            if res_name.len() > 0 {
+                                let res_types = obj_lower_strings(item, "types")
+                                let res_prefixes = Vec.new<str>()
+                                for prefix in obj_strings(item, "idPrefixes") {
+                                    let p = prefix.trim()
+                                    if p.len() > 0 { res_prefixes.push(p.clone()) }
+                                }
+                                resources.push(res_name.clone())
+                                resource_defs.push(ResourceEntry { name: res_name, types: res_types, id_prefixes: res_prefixes })
+                            } else {
+                                parse_warnings.push("ignored resource object without name")
+                            }
                         },
-                        _ => {}
+                        _ => parse_warnings.push("ignored malformed resource entry"),
                     }
                 }
             },
@@ -440,7 +671,10 @@ priv fn parse_manifest(body: str) -> Option<Manifest> {
             .Some(items) => {
                 for item in items {
                     match v_string(item) {
-                        .Some(s) => types.push(std.text.ascii_lower_str(s)),
+                        .Some(s) => {
+                            let clean = std.text.ascii_lower_str(s.trim())
+                            if clean.len() > 0 { types.push(clean) }
+                        },
                         .None => {}
                     }
                 }
@@ -456,7 +690,9 @@ priv fn parse_manifest(body: str) -> Option<Manifest> {
             .Some(items) => {
                 for item in items {
                     match v_string(item) {
-                        .Some(s) => id_prefixes.push(s),
+                        .Some(s) => {
+                            if s.len() > 0 { id_prefixes.push(s) }
+                        },
                         .None => {}
                     }
                 }
@@ -471,23 +707,38 @@ priv fn parse_manifest(body: str) -> Option<Manifest> {
         .Some(cv) => match v_list(cv) {
             .Some(items) => {
                 for item in items {
-                    if !v_is_object(item) { continue }
-                    let ctype = std.text.ascii_lower_str(obj_text(item, "type"))
-                    let cid = obj_text(item, "id")
-                    if ctype.len() == 0 || cid.len() == 0 { continue }
-                    let supports = false
-                    let need_extra = false
+                    if !v_is_object(item) {
+                        parse_warnings.push("ignored catalog entry that is not an object")
+                        continue
+                    }
+                    let ctype = std.text.ascii_lower_str(obj_text(item, "type").trim())
+                    let cid = obj_text(item, "id").trim()
+                    if ctype.len() == 0 || cid.len() == 0 {
+                        parse_warnings.push("ignored catalog entry without type or id")
+                        continue
+                    }
+                    let cname = obj_text(item, "name").trim()
+                    let genres = obj_strings(item, "genres")
+                    let extra_supported = obj_trimmed_strings(item, "extraSupported")
+                    let extra_required = obj_trimmed_strings(item, "extraRequired")
+                    let extras = Vec.new<ExtraEntry>()
                     match v_get(item, "extra") {
                         .Some(ev) => match v_list(ev) {
-                            .Some(extras) => {
-                                for ex in extras {
-                                    if !v_is_object(ex) { continue }
-                                    if std.text.ascii_lower_str(obj_text(ex, "name")) == "search" {
-                                        supports = true
-                                    }
-                                    match v_get(ex, "isRequired") {
-                                        .Some(rq) => if v_bool(rq) { need_extra = true },
-                                        .None => {}
+                            .Some(extra_defs) => {
+                                for ex in extra_defs {
+                                    match parse_extra_entry(ex) {
+                                        .Some(entry) => {
+                                            let parsed = entry
+                                            if vec_contains(extra_required, parsed.name) {
+                                                parsed.is_required = true
+                                            }
+                                            if !extra_entry_exists(extras, parsed.name) {
+                                                extras.push(parsed)
+                                            }
+                                        },
+                                        .None => {
+                                            parse_warnings.push("catalog ${cid} has an extra entry without a name")
+                                        }
                                     }
                                 }
                             },
@@ -495,19 +746,44 @@ priv fn parse_manifest(body: str) -> Option<Manifest> {
                         },
                         .None => {}
                     }
-                    let extra_supported = obj_strings(item, "extraSupported")
-                    for es in extra_supported {
-                        if std.text.ascii_lower_str(es) == "search" { supports = true }
+                    for name_s in extra_supported.clone() {
+                        if !extra_entry_exists(extras, name_s) {
+                            extras.push(ExtraEntry {
+                                name: name_s.clone(),
+                                is_required: vec_contains(extra_required, name_s),
+                                options: [],
+                            })
+                        }
                     }
-                    let extra_required = obj_strings(item, "extraRequired")
+                    for name_s in extra_required.clone() {
+                        if !extra_entry_exists(extras, name_s) {
+                            extras.push(ExtraEntry { name: name_s.clone(), is_required: true, options: [] })
+                        }
+                    }
+                    let supports = false
+                    let need_extra = false
+                    for ex in extras {
+                        if std.text.ascii_lower_str(ex.name) == "search" { supports = true }
+                        if ex.is_required { need_extra = true }
+                    }
+                    if extra_supported.len() > 0 {
+                        for name_s in extra_supported.clone() {
+                            if std.text.ascii_lower_str(name_s) == "search" { supports = true }
+                        }
+                    }
                     if extra_required.len() > 0 { need_extra = true }
                     let cid_lower = std.text.ascii_lower_str(cid)
                     if cid_lower == "search" || cid_lower.contains("search") { supports = true }
                     catalogs.push(CatalogEntry {
                         r#type: ctype,
                         id: cid,
+                        name: cname,
+                        genres: genres,
                         supports_search: supports,
                         requires_extra: need_extra,
+                        extras: extras,
+                        extra_supported: extra_supported,
+                        extra_required: extra_required,
                     })
                 }
             },
@@ -520,24 +796,56 @@ priv fn parse_manifest(body: str) -> Option<Manifest> {
         id: id,
         name: name,
         description: obj_text(root, "description"),
+        version: obj_text(root, "version"),
         resources: resources,
+        resource_defs: resource_defs,
         types: types,
         id_prefixes: id_prefixes,
         catalogs: catalogs,
+        parse_warnings: parse_warnings,
         raw: body.clone(),
     })
 }
 
 priv fn default_cinemeta() -> Addon {
+    let movie_extras = Vec.new<ExtraEntry>()
+    movie_extras.push(ExtraEntry { name: "search", is_required: false, options: [] })
+    movie_extras.push(ExtraEntry { name: "skip", is_required: false, options: [] })
+    let series_extras = Vec.new<ExtraEntry>()
+    series_extras.push(ExtraEntry { name: "search", is_required: false, options: [] })
+    series_extras.push(ExtraEntry { name: "skip", is_required: false, options: [] })
     let catalogs = Vec.new<CatalogEntry>()
-    catalogs.push(CatalogEntry { r#type: "movie", id: "top", supports_search: true, requires_extra: false })
-    catalogs.push(CatalogEntry { r#type: "series", id: "top", supports_search: true, requires_extra: false })
+    catalogs.push(CatalogEntry {
+        r#type: "movie",
+        id: "top",
+        name: "Popular",
+        genres: [],
+        supports_search: true,
+        requires_extra: false,
+        extras: movie_extras,
+        extra_supported: ["search", "skip"],
+        extra_required: [],
+    })
+    catalogs.push(CatalogEntry {
+        r#type: "series",
+        id: "top",
+        name: "Popular",
+        genres: [],
+        supports_search: true,
+        requires_extra: false,
+        extras: series_extras,
+        extra_supported: ["search", "skip"],
+        extra_required: [],
+    })
     let types = Vec.new<str>()
     types.push("movie")
     types.push("series")
     let resources = Vec.new<str>()
     resources.push("catalog")
     resources.push("meta")
+    let resource_defs = Vec.new<ResourceEntry>()
+    resource_defs.push(ResourceEntry { name: "catalog", types: [], id_prefixes: [] })
+    resource_defs.push(ResourceEntry { name: "meta", types: [], id_prefixes: [] })
     let prefixes = Vec.new<str>()
     prefixes.push("tt")
     Addon {
@@ -546,10 +854,13 @@ priv fn default_cinemeta() -> Addon {
             id: "com.linvo.cinemeta",
             name: "Cinemeta",
             description: "The official addon for movie and series catalogs",
+            version: "3.0.14",
             resources: resources,
+            resource_defs: resource_defs,
             types: types,
             id_prefixes: prefixes,
             catalogs: catalogs,
+            parse_warnings: [],
             raw: "{}",
         },
     }
@@ -567,23 +878,40 @@ priv fn manifest_type_allowed(m: Manifest, typ: str) -> bool {
     vec_contains(m.types, typ)
 }
 
-priv fn prefix_allowed(m: Manifest, identifier: str) -> bool {
-    if m.id_prefixes.len() == 0 || identifier.len() == 0 { return true }
-    for prefix in m.id_prefixes {
+priv fn prefix_list_allowed(prefixes: Vec<str>, identifier: str) -> bool {
+    if prefixes.len() == 0 || identifier.len() == 0 { return true }
+    for prefix in prefixes {
         if prefix.len() > 0 && identifier.starts_with(prefix) { return true }
     }
     false
 }
 
+priv fn prefix_allowed(m: Manifest, identifier: str) -> bool {
+    prefix_list_allowed(m.id_prefixes, identifier)
+}
+
 priv fn supports_resource(m: Manifest, resource: str, typ: str, identifier: str) -> bool {
-    if !manifest_type_allowed(m, typ) { return false }
-    if !vec_contains(m.resources, resource) { return false }
-    prefix_allowed(m, identifier)
+    for entry in m.resource_defs {
+        if entry.name == resource {
+            let types_ok = if entry.types.len() > 0 {
+                vec_contains(entry.types, typ)
+            } else {
+                manifest_type_allowed(m, typ)
+            }
+            if types_ok {
+                if entry.id_prefixes.len() > 0 {
+                    if prefix_list_allowed(entry.id_prefixes, identifier) { return true }
+                } else if prefix_list_allowed(m.id_prefixes, identifier) {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn catalog_available(m: Manifest, typ: str) -> bool {
-    if !manifest_type_allowed(m, typ) { return false }
-    vec_contains(m.resources, "catalog")
+    supports_resource(m, "catalog", typ, "")
 }
 
 priv fn select_catalog(m: Manifest, typ: str, searching: bool) -> Option<CatalogEntry> {
@@ -755,10 +1083,25 @@ priv fn save_addons(dir: str, addons: Vec<Addon>) -> () needs { std.sys.Fs } fai
 priv fn addon_installed_rows(addons: Vec<Addon>) -> Vec<Item> {
     let rows = Vec.new<Item>()
     for a in addons {
+        let warn_count = a.manifest.parse_warnings.len()
+        let health = if warn_count == 0 { "ok" } else { "warn" }
+        let count = a.manifest.catalogs.len()
+        let word = if count == 1u64 { "catalog" } else { "catalogs" }
+        let detail = if warn_count == 0 {
+            "Manifest read successfully · $count $word available."
+        } else {
+            "Manifest parsed with ${warn_count} warning(s): ${a.manifest.parse_warnings[0]}"
+        }
         rows.push(Item {
             title: a.manifest.name.clone(),
             description: a.manifest.description.clone(),
             url: a.url.clone(),
+            version: a.manifest.version.clone(),
+            resources: a.manifest.resources.clone(),
+            types: a.manifest.types.clone(),
+            catalog_count: a.manifest.catalogs.len(),
+            health: health.clone(),
+            health_detail: detail,
         })
     }
     rows
@@ -804,18 +1147,7 @@ priv fn normalize_catalog_meta(meta: std.json.Value, requested_type: str, tag: s
     })
 }
 
-priv fn catalog_from_addon(c: Addon, typ: str, query: str) -> Vec<Item> needs { std.sys.Process } fails { AddonError } {
-    let catalog = match select_catalog(c.manifest, typ, query.len() > 0) {
-        .Some(x) => x,
-        .None => fail .InvalidInput,
-    }
-    let extra = if query.len() > 0 {
-        "search=${pct_encode(query, false)}"
-    } else {
-        ""
-    }
-    let endpoint = endpoint_url(c.url, "catalog", typ, catalog.id, extra)
-    let body = http_get(endpoint, MAX_RESPONSE)?
+priv fn catalog_items_from_body(body: str, typ: str, tag: str) -> Vec<Item> fails { AddonError } {
     let root = match decode_json(body) {
         .Some(v) => v,
         .None => fail .BadJson,
@@ -828,15 +1160,36 @@ priv fn catalog_from_addon(c: Addon, typ: str, query: str) -> Vec<Item> needs { 
         .Some(xs) => xs,
         .None => fail .BadJson,
     }
-    let tag = source_tag(c.manifest, c.url)
     let out = Vec.new<Item>()
+    let seen = Vec.new<str>()
     for meta in metas {
         match normalize_catalog_meta(meta, typ, tag) {
-            .Some(item) => out.push(item),
+            .Some(item) => {
+                if !seen.contains(item.key.clone()) {
+                    seen.push(item.key.clone())
+                    out.push(item)
+                }
+            },
             .None => {}
         }
     }
     out
+}
+
+priv fn catalog_from_addon(c: Addon, typ: str, query: str) -> Vec<Item> needs { std.sys.Process } fails { AddonError } {
+    let catalog = match select_catalog(c.manifest, typ, query.len() > 0) {
+        .Some(x) => x,
+        .None => fail .InvalidInput,
+    }
+    let extra = if query.len() > 0 {
+        "search=${pct_encode(query, false)}"
+    } else {
+        ""
+    }
+    let endpoint = endpoint_url(c.url, "catalog", typ, catalog.id, extra)
+    let body = http_get(endpoint, MAX_RESPONSE)?
+    let tag = source_tag(c.manifest, c.url)
+    catalog_items_from_body(body, typ, tag)?
 }
 
 priv fn catalog_action(dir: str, type_arg: str, query_arg: str) -> Vec<Item> needs { std.sys.Fs, std.sys.Process } fails { AddonError } {
@@ -867,6 +1220,600 @@ priv fn catalog_action(dir: str, type_arg: str, query_arg: str) -> Vec<Item> nee
     }
     if success == 0 { fail .Network }
     results
+}
+
+// ---- Catalog browsing, catalog summaries and diagnostics ----
+
+priv struct Pair {
+    key: str
+    value: str
+}
+
+priv struct BrowseSpec {
+    addon: str
+    catalog: str
+    pairs: Vec<Pair>
+}
+
+priv struct BrowseTarget {
+    addon: Addon
+    catalog: CatalogEntry
+}
+
+priv fn scalar_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => if value { .Some("true") } else { .Some("false") },
+        _ => .None,
+    }
+}
+
+priv fn pair_index(pairs: Vec<Pair>, key: str) -> Option<u64> {
+    for i in 0..pairs.len() {
+        if pairs[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn set_pair(mut pairs: Vec<Pair>, key: str, value: str) {
+    match pair_index(pairs, key) {
+        .Some(idx) => pairs[idx].value = value.clone(),
+        .None => pairs.push(Pair { key: key.clone(), value: value.clone() }),
+    }
+}
+
+priv fn find_pair(pairs: Vec<Pair>, key: str) -> Option<str> {
+    for p in pairs {
+        if p.key == key { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+priv fn find_pair_ci(pairs: Vec<Pair>, key: str) -> Option<str> {
+    match find_pair(pairs, key) {
+        .Some(value) => return .Some(value),
+        .None => {}
+    }
+    let lower = std.text.ascii_lower_str(key.trim())
+    for p in pairs {
+        if std.text.ascii_lower_str(p.key.trim()) == lower { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+priv fn normalize_extra_value(raw: str) -> str {
+    raw.trim().clone()
+}
+
+priv fn normalize_request_extra_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "search" || lower == "genre" || lower == "skip" { return lower }
+    trimmed.clone()
+}
+
+priv fn parse_browse_spec(request_json: str) -> BrowseSpec fails { AddonError } {
+    let text = request_json.trim()
+    let body = if text.len() == 0 { "{}" } else { text }
+    let root = match decode_json(body) {
+        .Some(v) => v,
+        .None => fail .InvalidInput,
+    }
+    if !v_is_object(root) { fail .InvalidInput }
+    let addon_filter = match v_get(root, "addon") {
+        .Some(x) => match v_string(x) {
+            .Some(s) => s.trim().clone(),
+            .None => fail .InvalidInput,
+        },
+        .None => "",
+    }
+    if addon_filter.len() == 0 {
+        match v_get(root, "addon_id") {
+            .Some(x) => match v_string(x) {
+                .Some(s) => addon_filter = s.trim().clone(),
+                .None => fail .InvalidInput,
+            },
+            .None => {}
+        }
+    }
+    let catalog_filter = match v_get(root, "catalog") {
+        .Some(x) => match v_string(x) {
+            .Some(s) => s.trim().clone(),
+            .None => fail .InvalidInput,
+        },
+        .None => "",
+    }
+    if catalog_filter.len() == 0 {
+        match v_get(root, "catalog_id") {
+            .Some(x) => match v_string(x) {
+                .Some(s) => catalog_filter = s.trim().clone(),
+                .None => fail .InvalidInput,
+            },
+            .None => {}
+        }
+    }
+    let pairs = Vec.new<Pair>()
+
+    let extra_keys: Vec<str> = ["extra", "extras"]
+    for container_key in extra_keys {
+        match v_get(root, container_key) {
+            .Some(container) => match container {
+                .Object { keys, values } => {
+                    for i in 0..keys.len() {
+                        let k = normalize_request_extra_key(keys[i])
+                        if k.len() == 0 { continue }
+                        match values[i] {
+                            .Null => {}
+                            _ => match scalar_text(values[i]) {
+                                .Some(raw) => set_pair(mut pairs, k, raw),
+                                .None => fail .InvalidInput,
+                            },
+                        }
+                    }
+                },
+                .Null => {}
+                _ => fail .InvalidInput,
+            },
+            .None => {}
+        }
+    }
+
+    match v_get(root, "search") {
+        .Some(x) => match scalar_text(x) {
+            .Some(raw) => {
+                let val = normalize_extra_value(raw)
+                if val.len() > 0 { set_pair(mut pairs, "search", val) }
+            },
+            .None => fail .InvalidInput,
+        },
+        .None => {}
+    }
+    match v_get(root, "genre") {
+        .Some(x) => match scalar_text(x) {
+            .Some(raw) => {
+                let val = normalize_extra_value(raw)
+                if val.len() > 0 { set_pair(mut pairs, "genre", val) }
+            },
+            .None => fail .InvalidInput,
+        },
+        .None => {}
+    }
+    match v_get(root, "skip") {
+        .Some(x) => match scalar_text(x) {
+            .Some(raw) => {
+                let parsed = match parse_i64_opt(raw.trim()) {
+                    .Some(n) => n,
+                    .None => fail .InvalidInput,
+                }
+                if parsed < 0i64 { fail .InvalidInput }
+                set_pair(mut pairs, "skip", "${parsed}")
+            },
+            .None => fail .InvalidInput,
+        },
+        .None => {}
+    }
+
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let lower = std.text.ascii_lower_str(keys[i].trim())
+                if lower == "addon" || lower == "addon_id" || lower == "catalog" || lower == "catalog_id" || lower == "type" ||
+                    lower == "search" || lower == "genre" || lower == "skip" || lower == "extra" || lower == "extras" {
+                    continue
+                }
+                let k = normalize_request_extra_key(keys[i])
+                if k.len() == 0 { continue }
+                match values[i] {
+                    .Null => {}
+                    _ => match scalar_text(values[i]) {
+                        .Some(raw) => set_pair(mut pairs, k, raw),
+                        .None => fail .InvalidInput,
+                    },
+                }
+            }
+        },
+        _ => fail .InvalidInput,
+    }
+
+    match find_pair(pairs, "skip") {
+        .Some(raw) => {
+            let parsed = match parse_i64_opt(raw.trim()) {
+                .Some(n) => n,
+                .None => fail .InvalidInput,
+            }
+            if parsed < 0i64 { fail .InvalidInput }
+            set_pair(mut pairs, "skip", "${parsed}")
+        },
+        .None => {}
+    }
+
+    BrowseSpec { addon: addon_filter, catalog: catalog_filter, pairs: pairs }
+}
+
+priv fn required_extras_present(catalog: CatalogEntry, spec: BrowseSpec) -> bool {
+    for ex in catalog.extras {
+        if ex.is_required {
+            match find_pair_ci(spec.pairs, ex.name) {
+                .Some(value) => if value.trim().len() == 0 { return false },
+                .None => return false,
+            }
+        }
+    }
+    for required_name in catalog.extra_required {
+        match find_pair_ci(spec.pairs, required_name) {
+            .Some(value) => if value.trim().len() == 0 { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn validate_required_extras(catalog: CatalogEntry, spec: BrowseSpec) fails { AddonError } {
+    if !required_extras_present(catalog, spec) { fail .InvalidInput }
+}
+
+priv fn build_catalog_extra(catalog: CatalogEntry, spec: BrowseSpec) -> str fails { AddonError } {
+    validate_required_extras(catalog, spec)?
+    let parts = Vec.new<str>()
+    let emitted = Vec.new<str>()
+    for ex in catalog.extras {
+        match find_pair_ci(spec.pairs, ex.name) {
+            .Some(value) => {
+                if value.len() > 0 {
+                    parts.push("${pct_encode(ex.name, false)}=${pct_encode(value, false)}")
+                    emitted.push(std.text.ascii_lower_str(ex.name))
+                }
+            },
+            .None => {}
+        }
+    }
+    if !emitted.contains("skip") {
+        match find_pair(spec.pairs, "skip") {
+            .Some(value) => {
+                if value.len() > 0 {
+                    parts.push("skip=${pct_encode(value, false)}")
+                    emitted.push("skip")
+                }
+            },
+            .None => {}
+        }
+    }
+    let remaining = Vec.new<Pair>()
+    for p in spec.pairs.clone() {
+        if !emitted.contains(std.text.ascii_lower_str(p.key)) && p.value.len() > 0 {
+            remaining.push(p.clone())
+        }
+    }
+    remaining.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    for p in remaining {
+        parts.push("${pct_encode(p.key, false)}=${pct_encode(p.value, false)}")
+    }
+    std.text.join(parts, "&")
+}
+
+priv fn catalog_for_browse(m: Manifest, typ: str, spec: BrowseSpec) -> Option<CatalogEntry> {
+    if spec.catalog.len() > 0 {
+        for c in m.catalogs {
+            if c.r#type == typ && c.id == spec.catalog {
+                return .Some(c.clone())
+            }
+        }
+        return .None
+    }
+    let searching = match find_pair(spec.pairs, "search") {
+        .Some(value) => value.trim().len() > 0,
+        .None => false,
+    }
+    let first_ready: Option<CatalogEntry> = .None
+    let first_search: Option<CatalogEntry> = .None
+    for c in m.catalogs {
+        if c.r#type != typ { continue }
+        if !required_extras_present(c, spec) { continue }
+        if first_ready.is_none() { first_ready = .Some(c.clone()) }
+        if searching && c.supports_search && first_search.is_none() { first_search = .Some(c.clone()) }
+    }
+    if searching && first_search.is_some() { return first_search }
+    first_ready
+}
+
+priv fn addon_matches(a: Addon, filter: str) -> bool {
+    let f = filter.trim()
+    if f.len() == 0 { return true }
+    let lower = std.text.ascii_lower_str(f)
+    if std.text.ascii_lower_str(a.manifest.id) == lower { return true }
+    if std.text.ascii_lower_str(a.manifest.name) == lower { return true }
+    if a.url == f || std.text.ascii_lower_str(a.url) == lower { return true }
+    if source_tag(a.manifest, a.url) == f { return true }
+    false
+}
+
+priv fn choose_browse_target(addons: Vec<Addon>, typ: str, spec: BrowseSpec) -> Option<BrowseTarget> {
+    let installed = addons.len() > 0
+    if spec.addon.len() > 0 {
+        for a in addons {
+            if addon_matches(a, spec.addon) && catalog_available(a.manifest, typ) {
+                match catalog_for_browse(a.manifest, typ, spec) {
+                    .Some(c) => return .Some(BrowseTarget { addon: a.clone(), catalog: c }),
+                    .None => {}
+                }
+            }
+        }
+        let fallback = default_cinemeta()
+        if addon_matches(fallback, spec.addon) && catalog_available(fallback.manifest, typ) {
+            match catalog_for_browse(fallback.manifest, typ, spec) {
+                .Some(c) => return .Some(BrowseTarget { addon: fallback, catalog: c }),
+                .None => {}
+            }
+        }
+        return .None
+    }
+    for a in addons {
+        if catalog_available(a.manifest, typ) {
+            match catalog_for_browse(a.manifest, typ, spec) {
+                .Some(c) => return .Some(BrowseTarget { addon: a.clone(), catalog: c }),
+                .None => {}
+            }
+        }
+    }
+    if !installed || spec.catalog.len() == 0 {
+        let fallback = default_cinemeta()
+        if catalog_available(fallback.manifest, typ) {
+            match catalog_for_browse(fallback.manifest, typ, spec) {
+                .Some(c) => return .Some(BrowseTarget { addon: fallback, catalog: c }),
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn browse_action(dir: str, type_arg: str, request_json: str) -> Vec<Item> needs { std.sys.Fs, std.sys.Process } fails { AddonError } {
+    let typ = std.text.ascii_lower_str(type_arg.trim())
+    if typ != "movie" && typ != "series" { fail .InvalidInput }
+    let spec = parse_browse_spec(request_json)?
+    let addons = load_addons(dir)
+    let target = match choose_browse_target(addons, typ, spec) {
+        .Some(t) => t,
+        .None => fail .InvalidInput,
+    }
+    let extra = build_catalog_extra(target.catalog, spec)?
+    let endpoint = endpoint_url(target.addon.url, "catalog", typ, target.catalog.id, extra)
+    let body = http_get(endpoint, MAX_RESPONSE)?
+    let tag = source_tag(target.addon.manifest, target.addon.url)
+    catalog_items_from_body(body, typ, tag)?
+}
+
+pub fn browse(dir: str, type_arg: str, request_json: str) -> Result<Vec<Item>, AddonError> needs { std.sys.Fs, std.sys.Process } {
+    try {
+        .Ok(browse_action(dir, type_arg, request_json)?)
+    } catch {
+        AddonError.Usage => .Err(AddonError.Usage),
+        AddonError.InvalidUrl => .Err(AddonError.InvalidUrl),
+        AddonError.Unsupported => .Err(AddonError.Unsupported),
+        AddonError.Network => .Err(AddonError.Network),
+        AddonError.TooLarge => .Err(AddonError.TooLarge),
+        AddonError.Http => .Err(AddonError.Http),
+        AddonError.BadJson => .Err(AddonError.BadJson),
+        AddonError.InvalidManifest => .Err(AddonError.InvalidManifest),
+        AddonError.InvalidInput => .Err(AddonError.InvalidInput),
+        AddonError.Io => .Err(AddonError.Io),
+    }
+}
+
+priv fn catalog_info_from(a: Addon, c: CatalogEntry) -> CatalogInfo {
+    let extras_out = Vec.new<CatalogExtra>()
+    let required = Vec.new<str>()
+    let other = Vec.new<str>()
+    let genre_supported = false
+    for ex in c.extras {
+        extras_out.push(CatalogExtra {
+            name: ex.name.clone(),
+            is_required: ex.is_required,
+            options: ex.options.clone(),
+        })
+        let ex_lower = std.text.ascii_lower_str(ex.name)
+        if ex.is_required && !required.contains(ex.name.clone()) {
+            required.push(ex.name.clone())
+        }
+        if ex_lower == "genre" { genre_supported = true }
+        if ex_lower != "search" && ex_lower != "genre" && !other.contains(ex.name.clone()) {
+            other.push(ex.name.clone())
+        }
+    }
+    for req in c.extra_required {
+        let req_lower = std.text.ascii_lower_str(req)
+        if !required.contains(req.clone()) { required.push(req.clone()) }
+        if req_lower != "search" && req_lower != "genre" && !other.contains(req.clone()) {
+            other.push(req.clone())
+        }
+    }
+    let display_name = if c.name.len() > 0 { c.name.clone() } else { c.id.clone() }
+    CatalogInfo {
+        addon_id: a.manifest.id.clone(),
+        addon_name: a.manifest.name.clone(),
+        addon_url: a.url.clone(),
+        r#type: c.r#type.clone(),
+        id: c.id.clone(),
+        name: display_name,
+        genres: c.genres.clone(),
+        search: c.supports_search,
+        genre: genre_supported,
+        required_extras: required,
+        other_extras: other,
+        extras: extras_out,
+        extra_supported: c.extra_supported.clone(),
+        extra_required: c.extra_required.clone(),
+    }
+}
+
+pub fn catalogs_report(dir: str, addon_filter: str) -> Result<Vec<CatalogInfo>, AddonError> needs { std.sys.Fs } {
+    let addons = load_addons(dir)
+    let out = Vec.new<CatalogInfo>()
+    for a in addons {
+        if !addon_matches(a, addon_filter) { continue }
+        for c in a.manifest.catalogs {
+            out.push(catalog_info_from(a, c))
+        }
+    }
+    .Ok(out)
+}
+
+// Catalog inventory for the streaming Home: Cinemeta's default shelves are
+// always available alongside installed add-on catalogs, and are not duplicated
+// when the user has explicitly installed Cinemeta.
+pub fn home_catalogs_report(dir: str) -> Result<Vec<CatalogInfo>, AddonError> needs { std.sys.Fs } {
+    let addons = load_addons(dir)
+    let builtin = default_cinemeta()
+    let installed_cinemeta = false
+    for a in addons {
+        if a.manifest.id == builtin.manifest.id || a.url == builtin.url {
+            installed_cinemeta = true
+        }
+    }
+    let out = Vec.new<CatalogInfo>()
+    if !installed_cinemeta {
+        for c in builtin.manifest.catalogs {
+            out.push(catalog_info_from(builtin, c))
+        }
+    }
+    for a in addons {
+        for c in a.manifest.catalogs {
+            out.push(catalog_info_from(a, c))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn browse_or_empty(dir: str, typ: str, request: str) -> Vec<Item> needs { std.sys.Fs, std.sys.Process } {
+    let result: Result<Vec<Item>, AddonError> = try {
+        .Ok(browse(dir, typ, request)?)
+    } catch {
+        AddonError.Usage | AddonError.InvalidUrl | AddonError.Unsupported | AddonError.Network |
+        AddonError.TooLarge | AddonError.Http | AddonError.BadJson | AddonError.InvalidManifest |
+        AddonError.InvalidInput | AddonError.Io => .Err(AddonError.InvalidInput),
+    }
+    match result {
+        .Ok(items) => items,
+        .Err(_) => [],
+    }
+}
+
+// Streaming Home feed for the client. Builds rails from Cinemeta's built-in
+// catalog plus every installed add-on catalog that needs no required extras.
+// A single unreachable catalog is skipped so the rest of Home still loads.
+pub fn home_feed_json(dir: str) -> Result<str, AddonError> needs { std.sys.Fs, std.sys.Process } {
+    let catalogs = home_catalogs_report(dir)?
+    let shelves = Vec.new<HomeShelf>()
+    let seen = Vec.new<str>()
+    for info in catalogs {
+        if shelves.len() >= 6 { break }
+        let typ = info.r#type.clone()
+        if typ != "movie" && typ != "series" { continue }
+        if info.required_extras.len() > 0 { continue }
+        let url_hash = std.text.fmt_hex_u64(std.hash.fnv1a(std.bytes.of_str(info.addon_url)), 16)
+        let key = "${info.addon_id}:$typ:${info.id}:$url_hash"
+        if seen.contains(key.clone()) { continue }
+        seen.push(key.clone())
+        let request = std.json.encode(HomeBrowseRequest {
+            addon: info.addon_id.clone(),
+            catalog: info.id.clone(),
+        })
+        let items = browse_or_empty(dir, typ.clone(), request)
+        if items.is_empty() { continue }
+        let capped = Vec.new<Item>()
+        for item in items {
+            if capped.len() >= 48 { break }
+            capped.push(item.clone())
+        }
+        let title = if info.addon_id == "com.linvo.cinemeta" && info.id == "top" {
+            if typ == "movie" { "Popular movies" } else { "Popular series" }
+        } else if info.name.len() > 0 {
+            info.name.clone()
+        } else {
+            info.id.clone()
+        }
+        shelves.push(HomeShelf {
+            key,
+            title: title.clone(),
+            addon: info.addon_name.clone(),
+            kind: "catalog",
+            r#type: info.r#type.clone(),
+            catalog_id: info.id.clone(),
+            items: move capped,
+        })
+    }
+    .Ok(std.json.encode(HomeFeed { shelves }))
+}
+
+priv fn is_known_resource(name: str) -> bool {
+    name == "catalog" || name == "meta" || name == "stream" || name == "subtitles" || name == "addon_catalog"
+}
+
+pub fn diagnose_report(dir: str) -> Result<Vec<AddonDiagnosis>, AddonError> needs { std.sys.Fs } {
+    let addons = load_addons(dir)
+    let out = Vec.new<AddonDiagnosis>()
+    let core: Vec<str> = ["catalog", "meta", "stream", "subtitles"]
+    for a in addons {
+        let warnings = Vec.new<str>()
+        for warning in a.manifest.parse_warnings {
+            warnings.push(warning.clone())
+        }
+        let resources_out = Vec.new<ResourceInfo>()
+        let seen_resources = Vec.new<str>()
+        for entry in a.manifest.resource_defs {
+            let known = is_known_resource(entry.name)
+            if !known { warnings.push("unknown resource: ${entry.name}") }
+            if seen_resources.contains(entry.name.clone()) {
+                warnings.push("duplicate resource declaration: ${entry.name}")
+            }
+            seen_resources.push(entry.name.clone())
+            if entry.types.len() > 0 && a.manifest.types.len() > 0 {
+                for t in entry.types.clone() {
+                    if !vec_contains(a.manifest.types, t) {
+                        warnings.push("resource ${entry.name} declares type ${t} not in manifest types")
+                    }
+                }
+            }
+            let eff_types = if entry.types.len() > 0 { entry.types } else { a.manifest.types.clone() }
+            let eff_prefixes = if entry.id_prefixes.len() > 0 { entry.id_prefixes } else { a.manifest.id_prefixes.clone() }
+            resources_out.push(ResourceInfo {
+                name: entry.name.clone(),
+                types: eff_types,
+                id_prefixes: eff_prefixes,
+                supported: known,
+            })
+        }
+        for c in a.manifest.catalogs {
+            if a.manifest.types.len() > 0 && !vec_contains(a.manifest.types, c.r#type) {
+                warnings.push("catalog ${c.id} uses type ${c.r#type} not in manifest types")
+            }
+            if !supports_resource(a.manifest, "catalog", c.r#type, "") {
+                warnings.push("catalog ${c.id} is not served by a compatible catalog resource for ${c.r#type}")
+            }
+        }
+        let missing = Vec.new<str>()
+        for name in core {
+            if !vec_contains(a.manifest.resources, name) {
+                missing.push(name.clone())
+            }
+        }
+        let mut_ok = warnings.is_empty()
+        out.push(AddonDiagnosis {
+            id: a.manifest.id.clone(),
+            name: a.manifest.name.clone(),
+            description: a.manifest.description.clone(),
+            url: a.url.clone(),
+            ok: mut_ok,
+            warnings: warnings,
+            missing_resources: missing,
+            resources: resources_out,
+            types: a.manifest.types.clone(),
+            id_prefixes: a.manifest.id_prefixes.clone(),
+            catalog_count: a.manifest.catalogs.len(),
+        })
+    }
+    .Ok(out)
 }
 
 // ---- Details ----
@@ -1345,6 +2292,202 @@ priv fn quality_score(raw: std.json.Value) -> i64 {
     score
 }
 
+priv fn hints_of(raw: std.json.Value) -> Option<std.json.Value> {
+    match v_get(raw, "behaviorHints") {
+        .Some(bh) => if v_is_object(bh) { .Some(bh) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn find_i64_field(obj: std.json.Value, keys: Vec<str>) -> Option<i64> {
+    for key in keys {
+        match v_get(obj, key) {
+            .Some(x) => match parse_i64_value(x) {
+                .Some(n) => if n >= 0i64 { return .Some(n) },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn find_bool_field(obj: std.json.Value, keys: Vec<str>) -> Option<bool> {
+    for key in keys {
+        match v_get(obj, key) {
+            .Some(x) => match parse_bool_value(x) {
+                .Some(flag) => return .Some(flag),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn parse_labeled_number(lower: str, labels: Vec<str>) -> Option<i64> {
+    let n = lower.len()
+    for label in labels {
+        if label.len() == 0 { continue }
+        let from = 0u64
+        loop {
+            let found = std.text.find_sub_in(lower, from, n, label)
+            if found is .None { break }
+            let pos = found ?? n
+            let first = label.byte(0)
+            let word_label = first >= 48u8 && first <= 122u8
+            let valid_start = true
+            if word_label && pos > 0u64 {
+                let prev = lower.byte(pos - 1)
+                if (prev >= 48u8 && prev <= 57u8) || (prev >= 65u8 && prev <= 90u8) || (prev >= 97u8 && prev <= 122u8) {
+                    valid_start = false
+                }
+            }
+            let i = pos + label.len()
+            if valid_start {
+                while i < n {
+                    let b = lower.byte(i)
+                    if b == 32u8 || b == 9u8 || b == 58u8 || b == 61u8 || b == 45u8 || b == 124u8 || b == 40u8 {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                let start_digits = i
+                while i < n {
+                    let b = lower.byte(i)
+                    if b >= 48u8 && b <= 57u8 {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                if i > start_digits {
+                    let digits = slice_str(lower, start_digits, i)
+                    match parse_i64_opt(digits) {
+                        .Some(value) => return .Some(value),
+                        .None => {}
+                    }
+                }
+            }
+            from = pos + label.len()
+            if from >= n { break }
+        }
+    }
+    .None
+}
+
+priv fn parse_size_hint(text: str) -> u64 {
+    let t = text.trim()
+    if t.len() == 0 { return 0u64 }
+    let all_digits = for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { break false }
+    } else {
+        true
+    }
+    if all_digits {
+        return parse_u64_opt(t) ?? 0u64
+    }
+    parse_size_text(t)
+}
+
+priv fn size_unit_multiplier(unit: str) -> f64 {
+    if unit == "b" { return 1.0 }
+    if unit == "kb" || unit == "kib" { return 1024.0 }
+    if unit == "mb" || unit == "mib" { return 1048576.0 }
+    if unit == "gb" || unit == "gib" { return 1073741824.0 }
+    if unit == "tb" || unit == "tib" { return 1099511627776.0 }
+    0.0
+}
+
+priv fn parse_size_text(raw: str) -> u64 {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let n = lower.len()
+    let i = 0u64
+    loop {
+        if i >= n { break }
+        let b = lower.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        if !is_digit {
+            i += 1
+            continue
+        }
+        let start = i
+        let j = i
+        while j < n {
+            let d = lower.byte(j)
+            if d >= 48u8 && d <= 57u8 {
+                j += 1
+            } else {
+                break
+            }
+        }
+        if j < n && lower.byte(j) == 46u8 {
+            let frac = j + 1
+            let frac_digits = 0u64
+            while frac < n {
+                let d = lower.byte(frac)
+                if d >= 48u8 && d <= 57u8 {
+                    frac += 1
+                    frac_digits += 1
+                } else {
+                    break
+                }
+            }
+            if frac_digits > 0u64 { j = frac }
+        }
+        let number_text = slice_str(lower, start, j)
+        let k = j
+        while k < n && lower.byte(k) == 32u8 { k += 1 }
+        let unit_start = k
+        while k < n {
+            let u = lower.byte(k)
+            if u >= 97u8 && u <= 122u8 {
+                k += 1
+            } else {
+                break
+            }
+        }
+        let unit_len = k - unit_start
+        if unit_len >= 1u64 && unit_len <= 3u64 {
+            let unit = slice_str(lower, unit_start, k)
+            let mult = size_unit_multiplier(unit)
+            if mult > 0.0 {
+                let number = try { std.num.parse_f64(number_text)? } catch { std.Malformed { .. } => 0.0 }
+                if number > 0.0 {
+                    return (number * mult).to_u64()
+                }
+            }
+        }
+        i = j
+        if i <= start { i = start + 1 }
+    }
+    0u64
+}
+
+priv fn find_size_field(obj: std.json.Value, keys: Vec<str>) -> u64 {
+    for key in keys {
+        match v_get(obj, key) {
+            .Some(x) => {
+                match x {
+                    .Number { value } => {
+                        let n = parse_size_hint(value.text.trim())
+                        if n > 0u64 { return n }
+                    },
+                    .Str { value } => {
+                        let n = parse_size_hint(value)
+                        if n > 0u64 { return n }
+                    },
+                    _ => {}
+                }
+            },
+            .None => {}
+        }
+    }
+    0u64
+}
+
 priv fn normalize_stream(raw: std.json.Value, tag: str) -> Option<StreamRow> {
     if !v_is_object(raw) { return .None }
     let raw_url = obj_text(raw, "url").trim()
@@ -1427,6 +2570,110 @@ priv fn normalize_stream(raw: std.json.Value, tag: str) -> Option<StreamRow> {
     } else {
         source.clone()
     }
+    let size_keys: Vec<str> = ["videoSize", "size", "sizeBytes", "size_bytes", "fileSize"]
+    let filename = ""
+    match hints_of(raw) {
+        .Some(bh) => {
+            let hint_filename = obj_text(bh, "filename").trim()
+            if hint_filename.len() > 0 {
+                filename = hint_filename
+            } else {
+                let hint_name = obj_text(bh, "name").trim()
+                if hint_name.len() > 0 { filename = hint_name }
+            }
+        },
+        .None => {}
+    }
+    if filename.len() == 0 {
+        let direct_filename = obj_text(raw, "filename").trim()
+        if direct_filename.len() > 0 { filename = direct_filename }
+    }
+
+    let seed_keys: Vec<str> = ["seeds", "seeders", "seedCount", "seed_count"]
+    let peer_keys: Vec<str> = ["peers", "leechers", "peerCount", "peer_count"]
+    let seed_labels: Vec<str> = ["seeders", "seeds", "seed", "s:", "👤", "🟢"]
+    let peer_labels: Vec<str> = ["peers", "leechers", "leecher", "p:", "👥", "🔻"]
+    let cached_keys: Vec<str> = ["cached", "isCached", "is_cached", "cache"]
+    let text_parts = Vec.new<str>()
+    if name.len() > 0 { text_parts.push(name.clone()) }
+    if stream_title.len() > 0 { text_parts.push(stream_title.clone()) }
+    if raw_desc.len() > 0 { text_parts.push(raw_desc.clone()) }
+    if display_name.len() > 0 { text_parts.push(display_name.clone()) }
+    if filename.len() > 0 { text_parts.push(filename.clone()) }
+    let stream_text = std.text.ascii_lower_str(std.text.join(text_parts, " "))
+
+    let seeds = -1i64
+    match hints_of(raw) {
+        .Some(bh) => match find_i64_field(bh, seed_keys) {
+            .Some(n) => seeds = n,
+            .None => {}
+        },
+        .None => {}
+    }
+    if seeds < 0i64 {
+        match find_i64_field(raw, seed_keys) {
+            .Some(n) => seeds = n,
+            .None => {}
+        }
+    }
+    if seeds < 0i64 {
+        match parse_labeled_number(stream_text, seed_labels) {
+            .Some(n) => seeds = n,
+            .None => {}
+        }
+    }
+
+    let peers = -1i64
+    match hints_of(raw) {
+        .Some(bh) => match find_i64_field(bh, peer_keys) {
+            .Some(n) => peers = n,
+            .None => {}
+        },
+        .None => {}
+    }
+    if peers < 0i64 {
+        match find_i64_field(raw, peer_keys) {
+            .Some(n) => peers = n,
+            .None => {}
+        }
+    }
+    if peers < 0i64 {
+        match parse_labeled_number(stream_text, peer_labels) {
+            .Some(n) => peers = n,
+            .None => {}
+        }
+    }
+
+    let size_bytes = 0u64
+    match hints_of(raw) {
+        .Some(bh) => {
+            let hint_size = find_size_field(bh, size_keys)
+            if hint_size > 0u64 { size_bytes = hint_size }
+        },
+        .None => {}
+    }
+    if size_bytes == 0u64 {
+        let direct_size = find_size_field(raw, size_keys)
+        if direct_size > 0u64 { size_bytes = direct_size }
+    }
+    if size_bytes == 0u64 {
+        size_bytes = parse_size_text(stream_text)
+    }
+
+    let cached = match hints_of(raw) {
+        .Some(bh) => match find_bool_field(bh, cached_keys) {
+            .Some(flag) => flag,
+            .None => match find_bool_field(raw, cached_keys) {
+                .Some(flag) => flag,
+                .None => false,
+            },
+        },
+        .None => match find_bool_field(raw, cached_keys) {
+            .Some(flag) => flag,
+            .None => false,
+        },
+    }
+
     let identity = if torrent {
         "torrent\n${info_hash}\n${index}"
     } else {
@@ -1439,6 +2686,11 @@ priv fn normalize_stream(raw: std.json.Value, tag: str) -> Option<StreamRow> {
         description: description,
         source: source,
         index: index,
+        seeds: seeds,
+        peers: peers,
+        size_bytes: size_bytes,
+        filename: filename,
+        cached: cached,
     }
     .Some(StreamRow { item: item, score: quality_score(raw), identity: identity, seq: 0u64 })
 }
@@ -1756,6 +3008,8 @@ pub fn execute(dir: str, action: str, arg1: str, arg2: str) -> Result<Vec<Item>,
             .Ok(addon_installed_rows(next))
         } else if act == "catalog" {
             .Ok(catalog_action(dir, arg1, arg2)?)
+        } else if act == "browse" {
+            .Ok(browse_action(dir, arg1, arg2)?)
         } else if act == "details" {
             .Ok(details_action(dir, arg1, arg2)?)
         } else if act == "calendar" {
@@ -1781,8 +3035,42 @@ pub fn execute(dir: str, action: str, arg1: str, arg2: str) -> Result<Vec<Item>,
     }
 }
 
-fn write_rows(rows: Vec<Item>) -> bool needs { std.sys.Stdio } {
-    let encoded = std.json.encode(rows)
+pub fn execute_json(dir: str, action: str, arg1: str, arg2: str) -> Result<str, AddonError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let act = std.text.ascii_lower_str(action.trim())
+    try {
+        if act == "catalogs" {
+            let rows = catalogs_report(dir, arg1)?
+            .Ok(std.json.encode(rows))
+        } else if act == "home_catalogs" {
+            let rows = home_catalogs_report(dir)?
+            .Ok(std.json.encode(rows))
+        } else if act == "home" {
+            .Ok(home_feed_json(dir)?)
+        } else if act == "diagnose" || act == "doctor" {
+            let rows = diagnose_report(dir)?
+            .Ok(std.json.encode(rows))
+        } else if act == "browse" {
+            let rows = browse_action(dir, arg1, arg2)?
+            .Ok(std.json.encode(rows))
+        } else {
+            let rows = execute(dir, action, arg1, arg2)?
+            .Ok(std.json.encode(rows))
+        }
+    } catch {
+        AddonError.Usage => .Err(AddonError.Usage),
+        AddonError.InvalidUrl => .Err(AddonError.InvalidUrl),
+        AddonError.Unsupported => .Err(AddonError.Unsupported),
+        AddonError.Network => .Err(AddonError.Network),
+        AddonError.TooLarge => .Err(AddonError.TooLarge),
+        AddonError.Http => .Err(AddonError.Http),
+        AddonError.BadJson => .Err(AddonError.BadJson),
+        AddonError.InvalidManifest => .Err(AddonError.InvalidManifest),
+        AddonError.InvalidInput => .Err(AddonError.InvalidInput),
+        AddonError.Io => .Err(AddonError.Io),
+    }
+}
+
+fn write_json(encoded: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out("${encoded}\n")?; true } catch { std.sys.IoError { .. } => false }
 }
 
@@ -1796,8 +3084,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
     let action = args[1].clone()
     let arg1 = if args.len() > 2 { args[2].clone() } else { "" }
     let arg2 = if args.len() > 3 { args[3].clone() } else { "" }
-    match execute(dir, action, arg1, arg2) {
-        .Ok(rows) => if write_rows(rows) { 0u8 } else { 1u8 },
+    match execute_json(dir, action, arg1, arg2) {
+        .Ok(encoded) => if write_json(encoded) { 0u8 } else { 1u8 },
         .Err(e) => {
             std.sys.Stdio.eprintln(error_message(e))
             1u8

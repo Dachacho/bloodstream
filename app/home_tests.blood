@@ -1,0 +1,295 @@
+namespace app
+
+test "shelf layout columns and widths fit narrow and wide windows" {
+    let w840 = shelf_cols(601.0)
+    let w1200 = shelf_cols(941.0)
+    assert w840 == 4u64
+    assert w1200 == 6u64
+    assert (shelf_width(601.0, w840) - 139.75).abs() < 0.01
+    assert (shelf_width(941.0, w1200) - 145.166).abs() < 0.02
+    for a in 300..2400u64 {
+        let avail = a.to_f32()
+        let cols = shelf_cols(avail)
+        let w = shelf_width(avail, cols)
+        assert cols >= 2u64 && cols <= SHELF_MAX_COLS
+        assert w > 100.0
+        assert w * cols.to_f32() + SHELF_GAP * (cols - 1u64).to_f32() <= avail + 0.05
+    }
+    assert shelf_cols(-10.0) == 2u64
+    assert shelf_width(0.0, 4u64) == 0.0
+    assert shelf_cell_h(140.0) == 140.0 * 1.5 + SHELF_HEAD + SHELF_FOOT + SHELF_TITLE_H + SHELF_META_H
+}
+
+test "shelf paging clamps and steps without leaving a range" {
+    assert shelf_page_count(0u64, 5u64) == 1u64
+    assert shelf_page_count(11u64, 5u64) == 3u64
+    assert shelf_page_count(10u64, 5u64) == 2u64
+    assert shelf_clamp_page(9u64, 11u64, 5u64) == 2u64
+    assert shelf_clamp_page(0u64, 0u64, 5u64) == 0u64
+    assert shelf_page_start(1u64, 11u64, 5u64) == 5u64
+    assert shelf_page_start(9u64, 11u64, 5u64) == 10u64
+    assert shelf_page_step(0u64, true, 11u64, 5u64) == 1u64
+    assert shelf_page_step(2u64, true, 11u64, 5u64) == 2u64
+    assert shelf_page_step(2u64, false, 11u64, 5u64) == 1u64
+    assert shelf_page_step(0u64, false, 11u64, 5u64) == 0u64
+    assert shelf_page_step(5u64, false, 11u64, 5u64) == 1u64
+    assert shelf_page_step(0u64, true, 0u64, 5u64) == 0u64
+}
+
+test "home feed decodes the engine hook contract and tolerates empty output" {
+    let body = "{\"shelves\":[{\"key\":\"top\",\"title\":\"Top movies\",\"addon\":\"Acme\",\"kind\":\"catalog\",\"type\":\"movie\",\"catalog_id\":\"top\",\"items\":[{\"key\":\"m1\",\"title\":\"One\",\"type\":\"movie\"}]}]}"
+    let feed = decode_home_feed(body)
+    assert feed.len() == 1u64
+    assert feed[0].title == "Top movies" && feed[0].addon == "Acme"
+    assert feed[0].items.len() == 1u64 && feed[0].items[0].key == "m1"
+    let bare = decode_home_feed("[{\"title\":\"Bare\",\"items\":[{\"title\":\"Item\"}]}]")
+    assert bare.len() == 1u64 && bare[0].title == "Bare"
+    assert decode_home_feed("").is_empty()
+    assert decode_home_feed("   ").is_empty()
+    assert decode_home_feed("not json").is_empty()
+    assert decode_home_feed("{\"shelves\":[]}").is_empty()
+}
+
+test "home shelves keep Continue first and discard empty or duplicate feed entries" {
+    let local = Shelf {
+        key: "continue",
+        title: "Continue Watching",
+        kind: "continue",
+        items: [Item { key: "c1", title: "Current" }],
+    }
+    let feed: Vec<Shelf> = [
+        Shelf { key: "continue", title: "Duplicate", kind: "continue", items: [Item { title: "Dup" }] },
+        Shelf { key: "blank", title: "   ", items: [Item { title: "No title" }] },
+        Shelf { key: "empty", title: "Empty shelf", items: [] },
+        Shelf {
+            key: "",
+            title: " Movies ",
+            addon: " Acme ",
+            items: [Item { key: "m1", title: "Film" }, Item { key: "m2", title: "   " }],
+        },
+    ]
+    let assembled = assemble_home_shelves(.Some(local), feed)
+    assert assembled.len() == 2u64
+    assert assembled[0].kind == "continue" && assembled[0].items.len() == 1u64
+    assert assembled[1].key == "shelf-0"
+    assert assembled[1].title == "Movies" && assembled[1].addon == "Acme"
+    assert assembled[1].kind == "catalog" && assembled[1].items.len() == 1u64
+    assert assemble_home_shelves(.None, []).is_empty()
+}
+
+test "local continue records become a shelf only when unfinished titles exist" {
+    let film = Item { key: "m1", title: "Film", year: "2026" }
+    let rows: Vec<Record> = [
+        Record { key: "m1", title: "Film", data: std.json.encode(film), position: 100, duration: 400, favorite: false, finished: false },
+        Record { key: "m2", title: "Done", data: "{\"key\":\"m2\",\"title\":\"Done\"}", position: 40, duration: 40, favorite: true, finished: true },
+    ]
+    match continue_shelf_from_records(rows) {
+        .Some(shelf) => {
+            assert shelf.kind == "continue" && shelf.key == "continue"
+            assert shelf.title == "Continue Watching" && shelf.items.len() == 1u64
+            assert shelf.items[0].key == "m1"
+        },
+        .None => { assert false },
+    }
+    assert continue_shelf_from_records([]) is .None
+}
+
+test "home cards carry resume progress and fall back to item metadata" {
+    let item = Item { key: "m1", title: "Film", year: "2026" }
+    let rec = Record {
+        key: "m1", title: "Film", data: std.json.encode(item), position: 120, duration: 400,
+        favorite: false, finished: false,
+    }
+    let s = State {}
+    s.home.shelves = [
+        Shelf { key: "continue", title: "Continue Watching", kind: "continue", items: [item.clone()] },
+        Shelf { key: "top", title: "Top", items: [item.clone(), Item { key: "m2", title: "Second" }] },
+    ]
+    populate_home_cards(mut s, [rec])
+    assert s.home.pages.len() == 2u64
+    assert s.home.cards.len() == 2u64 && s.home.cards[0].len() == 1u64
+    assert s.home.cards[0][0].percent == 30u64
+    assert s.home.cards[0][0].caption.contains("Resume")
+    // The same saved title carries its resume point on any shelf it appears on.
+    assert s.home.cards[1][0].percent == 30u64
+    assert s.home.cards[1][0].caption.contains("Resume")
+    assert s.home.cards[1][1].percent == 0u64
+    assert s.home.cards[1][1].caption == ""
+    assert shelf_meta(s.home.shelves[0]) == "Pick up where you left off"
+    assert shelf_meta(s.home.shelves[1]) == "2 titles"
+}
+
+test "add-on badges and health degrade when only title description url exist" {
+    let minimal = Item { title: "Old", description: "Only", url: "https://sample.example/manifest.json" }
+    assert addon_badges(minimal).is_empty()
+    assert addon_health_label(minimal) == "Not checked"
+    assert addon_health_tone(minimal) == 0u8
+
+    let full = Item {
+        title: "Full",
+        url: "https://sample.example/full.json",
+        resources: ["catalog", "stream", "subtitles"],
+        types: ["movie", "series"],
+        catalog_count: 2u64,
+        health: "ok",
+    }
+    let badges = addon_badges(full)
+    assert badges.len() == 6u64
+    assert badges[0] == "Catalogs" && badges[1] == "Streams" && badges[2] == "Subtitles"
+    assert badges[3] == "2 catalogs" && badges[4] == "Movies" && badges[5] == "Series"
+    assert addon_health_label(full) == "Compatible" && addon_health_tone(full) == 1u8
+    assert addon_health_label(Item { health: "warning" }) == "Check add-on"
+    assert addon_health_tone(Item { health: "failed" }) == 3u8
+    assert addon_health_label(Item { health: "unexpected" }) == "unexpected"
+    // Rich engine rows may carry extra manifest fields; unknown keys are ignored.
+    let row = std.json.decode<Item>("{\"title\":\"Addon\",\"description\":\"d\",\"url\":\"u\",\"catalogs\":[{\"id\":\"top\"}],\"logo\":\"x\"}") ?? Item {}
+    assert row.title == "Addon" && row.url == "u" && addon_badges(row).is_empty()
+}
+
+// ---- Home rendering and interaction ----
+
+@derive(Copy)
+priv struct HomeProbe {
+    pub kind: u64 = 0
+    pub shelf: u64 = 0
+    pub item: u64 = 0
+    pub cols: u64 = 0
+    pub next: bool = false
+    pub empty: bool = false
+}
+
+priv fn hp_items(prefix: str, n: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..n {
+        out.push(Item {
+            key: "$prefix-$i",
+            title: "Sample title ${i + 1}",
+            r#type: if i % 3u64 == 0u64 { "series" } else { "movie" },
+            year: "2026",
+            genres: ["Drama"],
+        })
+    }
+    out
+}
+
+priv fn hp_state(empty: bool) -> State {
+    let s = State {}
+    s.reduced = true
+    s.page.route = "home"
+    s.home.loaded = true
+    if !empty {
+        s.home.shelves = [
+            Shelf { key: "continue", title: "Continue Watching", kind: "continue", items: hp_items("c", 4u64) },
+            Shelf { key: "top", title: "Trending movies", addon: "Sample add-on", items: hp_items("m", 10u64) },
+        ]
+        populate_home_cards(mut s, [])
+        s.home.cards[0][0].percent = 40u64
+        s.home.cards[0][0].caption = "Resume  12:00"
+    }
+    s
+}
+
+priv fn hp_draw(h: HomeProbe, mut v: ui.View<Msg>) {
+    let p = colors(false)
+    let s = hp_state(h.empty)
+    v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(28.0, 22.0), gap: 0.0 }) { mut v =>
+        v.scroll("results", ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
+            let avail = v.width() - 56.0
+            home_room(mut v, p, s, avail)
+        }
+    }
+}
+
+priv fn hp_on(mut h: HomeProbe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .ShelfItem { shelf, item } => { h.kind = 1u64; h.shelf = shelf; h.item = item }
+        .ShelfStep { shelf, next, cols } => { h.kind = 2u64; h.shelf = shelf; h.next = next; h.cols = cols }
+        .SeeAll(shelf) => { h.kind = 3u64; h.shelf = shelf }
+        _ => {}
+    }
+    move cmds
+}
+
+priv fn hp_frame(mut w: ui.Scene<Msg>, h: HomeProbe) -> ui.engine.FrameKind {
+    let sh = ui.FakeShell {}
+    let app: HomeProbe = h
+    w.invalidate()
+    w.input_with(mut app, .Tick { now_ns: 10_000_000u64 }, hp_draw, hp_on)
+    w.step_with(app, mut sh, ui.OutlineText {}, hp_draw)
+}
+
+priv fn hp_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return ui.Rect.zero()
+    }
+    r
+}
+
+priv fn hp_click(mut w: ui.Scene<Msg>, mut h: HomeProbe, x: f32, y: f32) {
+    w.input_with(mut h, .Move { x, y }, hp_draw, hp_on)
+    w.input_with(mut h, .Down { x, y }, hp_draw, hp_on)
+    w.input_with(mut h, .Up { x, y }, hp_draw, hp_on)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(h, mut sh, ui.OutlineText {}, hp_draw)
+}
+
+priv fn hp_shelf_id(si: u64) -> ui.Id {
+    ui.key("root").child("results").child("home-room").index(si)
+}
+
+priv fn hp_card_id(si: u64, slot: u64) -> ui.Id {
+    hp_shelf_id(si).child("rail").child("card").index(slot)
+}
+
+test "home shelf cards fit wide and narrow widths and never exceed the rail" {
+    for width in [996.0f32, 601.0f32] {
+        let w = ui.Scene.open<Msg>(2048, width, 900.0)
+        w.prefer(.Instant)
+        let h = HomeProbe {}
+        let _ = hp_frame(mut w, h)
+        let avail = width - 56.0
+        let cols = shelf_cols(avail)
+        let cw = shelf_width(avail, cols)
+        let first = hp_rect(w, hp_card_id(1u64, 0u64).child("sheet").child("stage").child("cover"))
+        assert (first.w - cw).abs() < 0.05
+        let last = hp_rect(w, hp_card_id(1u64, cols - 1u64).child("sheet").child("stage").child("cover"))
+        assert last.x + last.w <= width - 28.0 + 0.05
+        assert last.x > first.x
+        assert first.y > 0.0
+        let title = hp_rect(w, hp_card_id(1u64, 0u64).child("sheet").child("name"))
+        assert title.x == first.x && title.y > first.y + first.h - 1.0
+        let see = hp_rect(w, hp_shelf_id(0u64).child("head").child("controls").child("see-all"))
+        assert see.w > 40.0 && see.x + see.w <= width - 28.0 + 0.05
+    }
+}
+
+test "home card, See all and chevron controls route their messages" {
+    let w = ui.Scene.open<Msg>(2048, 996.0, 900.0)
+    w.prefer(.Instant)
+    let h = HomeProbe {}
+    let _ = hp_frame(mut w, h)
+    let cover = hp_rect(w, hp_card_id(1u64, 0u64).child("sheet").child("stage").child("cover"))
+    hp_click(mut w, mut h, cover.x + cover.w * 0.5, cover.y + cover.h * 0.5)
+    assert h.kind == 1u64 && h.shelf == 1u64 && h.item == 0u64
+
+    let see = hp_rect(w, hp_shelf_id(1u64).child("head").child("controls").child("see-all"))
+    assert see.w > 40.0 && see.h == 30.0
+    hp_click(mut w, mut h, see.x + see.w * 0.5, see.y + see.h * 0.5)
+    assert h.kind == 3u64 && h.shelf == 1u64
+
+    let cols = shelf_cols(996.0 - 56.0)
+    let next = hp_rect(w, hp_shelf_id(1u64).child("head").child("controls").child("next"))
+    hp_click(mut w, mut h, next.x + next.w * 0.5, next.y + next.h * 0.5)
+    assert h.kind == 2u64 && h.shelf == 1u64 && h.next
+    assert h.cols == cols
+}
+
+test "home renders the empty state without inventing shelves" {
+    let w = ui.Scene.open<Msg>(2048, 996.0, 900.0)
+    w.prefer(.Instant)
+    let h = HomeProbe { empty: true }
+    let _ = hp_frame(mut w, h)
+    assert w.rect_of(hp_shelf_id(0u64)) is .None
+    assert w.rect_of(ui.key("root").child("results").child("home-room").child("home-empty").child("inner").child("actions").child("addons")) is .Some(_)
+}

@@ -30,11 +30,214 @@ pub fn smoke(mut rt: Runtime, path: str) -> u8 needs { Services, std.sys.Clock }
 
 // Exercise the Metal renderer at chosen timestamps. No network, library,
 // settings, or actual playback is involved in this deterministic design preview.
+// All preview catalog/shelf/add-on rows are clearly marked sample data.
 priv fn frame(mut sh: ui.Window, mut scene: ui.Scene<Msg>, s: State, name: str) -> bool needs { ui.WindowHost } {
     scene.invalidate()
     let kind = scene.step_host_with(s, mut sh, draw)
     let _ = sh.present_offscreen(mut scene, kind, false)
     sh.screenshot("build/$name.png")
+}
+
+priv fn pv_movie(key: str, title: str, year: str, genre: str, rating: str, runtime: str, desc: str) -> Item {
+    Item {
+        key: key.clone(),
+        title: title.clone(),
+        r#type: "movie",
+        year: year.clone(),
+        genres: [genre.clone()],
+        rating: rating.clone(),
+        runtime: runtime.clone(),
+        description: desc.clone(),
+    }
+}
+
+priv fn pv_series(key: str, title: str, year: str, genre: str, rating: str, desc: str) -> Item {
+    Item {
+        key: key.clone(),
+        title: title.clone(),
+        r#type: "series",
+        year: year.clone(),
+        genres: [genre.clone()],
+        rating: rating.clone(),
+        runtime: "1 season",
+        description: desc.clone(),
+    }
+}
+
+priv fn pv_shelf(key: str, title: str, addon: str, kind: str, items: Vec<Item>) -> Shelf {
+    Shelf {
+        key: key.clone(),
+        title: title.clone(),
+        addon: addon.clone(),
+        kind: kind.clone(),
+        r#type: "movie",
+        catalog_id: key.clone(),
+        items: items.clone(),
+    }
+}
+
+priv fn pv_home_items() -> Vec<Shelf> {
+    let movies: Vec<Item> = [
+        pv_movie("sample-m1", "The Silent Meridian", "2026", "Drama", "8.4", "118 min", "A cartographer follows a fading radio signal across a sleeping coast."),
+        pv_movie("sample-m2", "Glass Horizon", "2025", "Sci-Fi", "8.1", "126 min", "A weather engineer wakes to find the sky above her city missing."),
+        pv_movie("sample-m3", "Night Atlas", "2026", "Thriller", "7.9", "104 min", "A night archivist uncovers a map of every road not yet taken."),
+        pv_movie("sample-m4", "Paper Comets", "2024", "Drama", "8.0", "112 min", "Two siblings rebuild their father's observatory one summer at a time."),
+        pv_movie("sample-m5", "Harbor Lights", "2025", "Mystery", "7.7", "99 min", "A ferry town keeps one lamp burning for a boat that never returns."),
+        pv_movie("sample-m6", "A Winter Signal", "2026", "Drama", "8.3", "121 min", "A remote listening post receives a broadcast from the following spring."),
+        pv_movie("sample-m7", "Vermilion Coast", "2024", "Adventure", "7.8", "133 min", "A salvage crew charts a red shoreline that appears on no map."),
+        pv_movie("sample-m8", "The Last Projection", "2025", "Drama", "8.2", "116 min", "The final projectionist in a mountain town screens one last reel."),
+        pv_movie("sample-m9", "Static Bloom", "2026", "Sci-Fi", "7.6", "108 min", "A botanist grows flowers that only open under radio interference."),
+        pv_movie("sample-m10", "Midnight Cartography", "2025", "Mystery", "8.0", "110 min", "An overnight train carries a mapmaker and a destination no one chose."),
+    ]
+    let series: Vec<Item> = [
+        pv_series("sample-s1", "Northbound", "2026", "Drama", "8.5", "A coastal rescue crew faces a winter of impossible calls."),
+        pv_series("sample-s2", "The Observatory", "2025", "Sci-Fi", "8.2", "Four astronomers keep watch over a star that answers back."),
+        pv_series("sample-s3", "Second Light", "2026", "Drama", "7.9", "A small town cinema reopens and changes its neighbors."),
+        pv_series("sample-s4", "Field Notes", "2025", "Documentary", "8.0", "Naturalists document one watershed through four seasons."),
+        pv_series("sample-s5", "After the Rain", "2024", "Drama", "7.8", "A rain-soaked city finds its rhythm again one block at a time."),
+        pv_series("sample-s6", "Glasshouse", "2026", "Mystery", "8.1", "A botanical garden hides a room that appears only at dusk."),
+        pv_series("sample-s7", "Solar Tide", "2025", "Sci-Fi", "8.3", "Orbital farmers race a solar storm to bring in the last harvest."),
+        pv_series("sample-s8", "Low Country", "2026", "Thriller", "7.7", "A tide gauge technician notices the water rising in one town only."),
+    ]
+    let scifi: Vec<Item> = [
+        pv_movie("sample-x1", "Orbit of Thieves", "2026", "Sci-Fi", "7.8", "124 min", "A salvage crew takes one last job above a locked planet."),
+        pv_movie("sample-x2", "Quiet Machines", "2025", "Sci-Fi", "8.0", "109 min", "An engineer teaches a silent factory to remember its workers."),
+        pv_movie("sample-x3", "Tidal Memory", "2024", "Sci-Fi", "7.9", "115 min", "A memory courier crosses a flooded city before the next tide."),
+        pv_series("sample-x4", "Signal Garden", "2026", "Sci-Fi", "8.2", "A relay station grows a garden from broadcast seeds."),
+        pv_movie("sample-x5", "The Long Orbit", "2025", "Sci-Fi", "8.1", "131 min", "Two rivals share a supply run around a dying moon."),
+        pv_movie("sample-x6", "Paper Satellites", "2026", "Sci-Fi", "7.6", "101 min", "Students launch a homemade probe toward a passing comet."),
+        pv_series("sample-x7", "Deep Field", "2024", "Sci-Fi", "8.0", "A survey ship maps a nebula that keeps rearranging itself."),
+        pv_movie("sample-x8", "Afterimage", "2025", "Sci-Fi", "7.7", "113 min", "A photographer captures a city that exists for one second a day."),
+    ]
+    let continue_items: Vec<Item> = [
+        pv_movie("sample-c1", "The Silent Meridian", "2026", "Drama", "8.4", "118 min", "A cartographer follows a fading radio signal across a sleeping coast."),
+        pv_series("sample-c2", "The Observatory", "2025", "Sci-Fi", "8.2", "Four astronomers keep watch over a star that answers back."),
+        pv_movie("sample-c3", "Glass Horizon", "2025", "Sci-Fi", "8.1", "126 min", "A weather engineer wakes to find the sky above her city missing."),
+        pv_movie("sample-c4", "Harbor Lights", "2025", "Mystery", "7.7", "99 min", "A ferry town keeps one lamp burning for a boat that never returns."),
+    ]
+    [
+        pv_shelf("continue", "Continue Watching", "Sample library", "continue", continue_items),
+        pv_shelf("trending", "Trending movies", "Sample add-on", "catalog", movies),
+        pv_shelf("new-series", "New series", "Sample add-on", "catalog", series),
+        pv_shelf("scifi", "Sci-Fi & beyond", "Sample add-on", "catalog", scifi),
+    ]
+}
+
+priv fn preview_home(mut s: State) {
+    s.prefs.light = false
+    s.back.clear()
+    s.field = ""
+    s.error = ""
+    s.status = ""
+    s.loading = false
+    s.playing = false
+    s.page = Page { route: "home" }
+    s.cards.clear()
+    s.stage = Stage {}
+    s.home.shelves = pv_home_items()
+    s.home.pages = [0u64, 0u64, 0u64, 0u64]
+    s.home.loaded = true
+    populate_home_cards(mut s, [])
+    if s.home.cards.len() >= 1u64 && s.home.cards[0].len() >= 2u64 {
+        s.home.cards[0][0].percent = 64
+        s.home.cards[0][0].caption = "Resume  39:12"
+        s.home.cards[0][1].percent = 28
+        s.home.cards[0][1].caption = "Resume  12:40"
+        s.home.cards[0][2].percent = 82
+        s.home.cards[0][2].caption = "Resume  48:05"
+    }
+    s.revision += 1
+}
+
+priv fn preview_addons(mut s: State) {
+    s.prefs.light = false
+    s.back.clear()
+    s.field = ""
+    s.error = ""
+    s.status = ""
+    s.loading = false
+    s.playing = false
+    s.page = Page { route: "addons" }
+    s.cards.clear()
+    s.stage = Stage {}
+    let rows: Vec<Item> = [
+        Item {
+            key: "addon-sample-catalog",
+            title: "Public Catalog",
+            description: "A sample catalog add-on with movie and series shelves and multiple stream sources.",
+            url: "https://sample.example/public-catalog/manifest.json",
+            version: "1.4.0",
+            resources: ["catalog", "meta", "stream"],
+            types: ["movie", "series"],
+            catalog_count: 3u64,
+            health: "ok",
+            health_detail: "Manifest read successfully · 3 catalogs available.",
+        },
+        Item {
+            key: "addon-sample-subs",
+            title: "Open Subtitles",
+            description: "A sample subtitle add-on that supplies tracks for movies and episodes.",
+            url: "https://sample.example/opensubtitles/manifest.json",
+            version: "3.0.1",
+            resources: ["subtitles"],
+            types: ["movie", "series"],
+            health: "warn",
+            health_detail: "Manifest loaded, but one catalog is temporarily unavailable.",
+        },
+        Item {
+            key: "addon-sample-minimal",
+            title: "Local Archive",
+            description: "An older sample manifest that only reports its name, description and URL.",
+            url: "https://sample.example/archive/manifest.json",
+        },
+    ]
+    for row in rows {
+        s.page.items.push(row.clone())
+        s.cards.push(Card { caption: "" })
+    }
+    s.revision += 1
+}
+
+priv fn preview_library(mut s: State) {
+    s.prefs.light = false
+    s.back.clear()
+    s.field = ""
+    s.error = ""
+    s.status = ""
+    s.loading = false
+    s.playing = false
+    s.page = Page { route: "continue" }
+    s.cards.clear()
+    s.stage = Stage {}
+    let shelves = pv_home_items()
+    let items = shelves[1].items.clone()
+    for i in 0..9u64 {
+        s.page.items.push(items[i].clone())
+        let card = Card { caption: "2026", saved: i == 1u64 || i == 4u64 }
+        if i == 0u64 { card.caption = "Resume  39:12"; card.percent = 64u64 }
+        if i == 1u64 { card.caption = "Resume  12:40"; card.percent = 28u64 }
+        if i == 2u64 { card.caption = "Watched" }
+        s.cards.push(move card)
+    }
+    s.revision += 1
+}
+
+priv fn preview_settings(mut s: State) {
+    s.prefs.light = true
+    s.prefs.autoplay = true
+    s.prefs.quality = 2u64
+    s.prefs.reduce_motion = false
+    s.back.clear()
+    s.field = ""
+    s.error = ""
+    s.status = ""
+    s.loading = false
+    s.playing = false
+    s.private_session = false
+    s.page = Page { route: "settings" }
+    s.cards.clear()
+    s.stage = Stage {}
+    s.revision += 1
 }
 
 pub fn preview() -> u8 needs { ui.WindowHost } {
@@ -52,7 +255,7 @@ pub fn preview() -> u8 needs { ui.WindowHost } {
     s.loading = false
     s.revision += 1
     for i in 0..14u64 {
-        let title = if i == 0 { "Ray Gunn" } else if i == 1 { "The Architecture of Memory" } else { "Local film ${i+1}" }
+        let title = if i == 0 { "Ray Gunn" } else if i == 1 { "The Architecture of Memory" } else { "Preview film ${i+1}" }
         let genre: Vec<str> = if i == 0 { ["Animation", "Sci-Fi"] } else if i == 1 { ["Documentary"] } else { ["Drama"] }
         s.page.items.push(Item { key: "demo-$i", title, r#type: "movie", year: "2026",
             genres: genre, rating: "8.4", runtime: "119 min",
@@ -100,10 +303,29 @@ pub fn preview() -> u8 needs { ui.WindowHost } {
     s.elapsed_ms = 2500
     if !frame(mut sh, mut scene, s, "detail") { return 6 }
 
+    // Home dashboard with deterministic, clearly-labelled sample shelves.
+    preview_home(mut s)
+    s.now_ms = 2600
+    s.elapsed_ms = 2600
+    if !frame(mut sh, mut scene, s, "home") { return 7 }
+
+    // Streaming add-on manager.
+    preview_addons(mut s)
+    s.now_ms = 2700
+    s.elapsed_ms = 2700
+    if !frame(mut sh, mut scene, s, "addons") { return 8 }
+
+    // Library room with Continue / Favorites / History / Calendar tabs.
+    preview_library(mut s)
+    s.now_ms = 2800
+    s.elapsed_ms = 2800
+    if !frame(mut sh, mut scene, s, "library") { return 9 }
+
     // Saved titles show the wall without a marketing rail above it.
     s.back.clear()
     s.page = Page { route: "favorites", query: "" }
     s.cards.clear()
+    s.page.items.clear()
     for i in 0..12u64 {
         s.page.items.push(Item { key: "saved-$i", title: if i == 0 { "The Architecture of Memory" } else { "Saved film ${i+1}" },
             r#type: "movie", year: "2026", genres: ["Sci-Fi"] })
@@ -113,19 +335,30 @@ pub fn preview() -> u8 needs { ui.WindowHost } {
     }
     s.stage = Stage {}
     s.revision += 1
-    s.now_ms = 2700
-    s.elapsed_ms = 2700
-    if !frame(mut sh, mut scene, s, "wall") { return 7 }
+    s.now_ms = 2900
+    s.elapsed_ms = 2900
+    if !frame(mut sh, mut scene, s, "wall") { return 10 }
 
-    s.prefs.light = true
-    s.prefs.autoplay = true
-    s.prefs.quality = 2
-    s.back.clear()
-    s.page = Page { route: "settings" }
-    s.cards.clear()
-    s.revision += 1
-    s.now_ms = 2800
-    s.elapsed_ms = 2800
-    if !frame(mut sh, mut scene, s, "settings") { return 8 }
+    preview_settings(mut s)
+    s.now_ms = 3000
+    s.elapsed_ms = 3000
+    if !frame(mut sh, mut scene, s, "settings") { return 11 }
+
+    // Narrow 840 pt layout checks for every redesigned room.
+    let nsh = ui.Window.open(840.0, 700.0, "Bloodstream", .Dark, .Headless { scale: .Scale1x })
+    if !nsh.is_open() { return 12 }
+    defer nsh.close()
+    let nscene = ui.Scene.open<Msg>(1280, 840.0, 700.0)
+    nscene.prefer(.Instant)
+    let ns = State { elapsed_ms: 3200, now_ms: 3200 }
+    if nsh.font(ui.FACE_USER, "AvenirNextCondensed-Heavy", 0) { ns.display_face = ui.FACE_USER }
+    preview_home(mut ns)
+    if !frame(mut nsh, mut nscene, ns, "narrow-home") { return 13 }
+    preview_addons(mut ns)
+    if !frame(mut nsh, mut nscene, ns, "narrow-addons") { return 14 }
+    preview_library(mut ns)
+    if !frame(mut nsh, mut nscene, ns, "narrow-library") { return 15 }
+    preview_settings(mut ns)
+    if !frame(mut nsh, mut nscene, ns, "narrow-settings") { return 16 }
     0
 }

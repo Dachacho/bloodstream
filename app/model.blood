@@ -16,6 +16,46 @@ pub struct Item {
     pub backdrop: str = ""
     pub runtime: str = ""
     pub rating: str = ""
+    // Optional structured hints from stream add-ons, used by ranking.
+    pub seeds: i64 = -1
+    pub peers: i64 = -1
+    pub size_bytes: u64 = 0
+    pub filename: str = ""
+    pub cached: bool = false
+    // Optional add-on diagnostics. Missing fields keep older add-on helpers
+    // working and simply hide the corresponding badges/status in the UI.
+    pub version: str = ""
+    pub resources: Vec<str> = []
+    pub types: Vec<str> = []
+    pub catalog_count: u64 = 0
+    pub health: str = ""
+    pub health_detail: str = ""
+}
+
+// A Home shelf is served by the add-on engine's `home` action (or by the
+// local Continue Watching library). Missing optional fields are fine.
+@derive(std.Json)
+pub struct Shelf {
+    pub key: str = ""
+    pub title: str = ""
+    pub addon: str = ""
+    pub kind: str = "catalog"
+    pub r#type: str = ""
+    pub catalog_id: str = ""
+    pub items: Vec<Item> = []
+}
+
+// Expected stdout of `bloodstream-addons ROOT home "" ""`:
+//   {"shelves":[Shelf,...]}   (a bare [Shelf,...] array is also accepted)
+@derive(std.Json)
+pub struct HomeFeed {
+    pub shelves: Vec<Shelf> = []
+}
+
+@derive(Copy, Eq)
+pub struct ArtSlot {
+    pub shelf: u64 = 0
+    pub index: u64 = 0
 }
 
 pub struct Page {
@@ -28,6 +68,8 @@ pub struct Page {
     pub subtitle_label: str = ""
     pub personalized: bool = false
     pub feature: u64 = 0
+    pub shelf_title: str = ""
+    pub shelf_addon: str = ""
 }
 
 pub struct Card {
@@ -63,6 +105,11 @@ pub enum Msg {
     Autoplay
     Quality
     Clear
+    ShelfItem { shelf: u64, item: u64 }
+    ShelfStep { shelf: u64, next: bool, cols: u64 }
+    SeeAll(u64)
+    Safety
+    CacheLimit
 }
 
 @derive(std.Json, Copy)
@@ -71,6 +118,19 @@ pub struct Preferences {
     pub autoplay: bool = false
     pub quality: u64 = 0
     pub reduce_motion: bool = false
+    // 0 Balanced, 1 Strict, 2 Off. A missing field from older settings means
+    // Balanced, matching the default ranking engine behaviour.
+    pub safety: u64 = 0
+    // 0 = unlimited, otherwise maximum disk cache in MiB.
+    pub cache_limit_mb: u64 = 2048
+}
+
+pub struct HomeState {
+    pub shelves: Vec<Shelf> = []
+    pub pages: Vec<u64> = []
+    pub cards: Vec<Vec<Card>> = []
+    pub art_slots: Vec<ArtSlot> = []
+    pub loaded: bool = false
 }
 
 pub struct State {
@@ -78,6 +138,7 @@ pub struct State {
     pub prefs: Preferences = Preferences {}
     pub back: Vec<Page> = []
     pub cards: Vec<Card> = []
+    pub home: HomeState = HomeState {}
     pub pending: Vec<Msg> = []
     pub field: str = ""
     pub loading: bool = false
@@ -95,6 +156,7 @@ pub struct State {
     pub play_percent: f32 = 0.0
     pub stage: Stage = Stage {}
     pub display_face: u8 = ui.FACE_BOLD
+    pub cache_bytes: u64 = 0
 }
 
 pub const BATCH: u64 = 36
@@ -103,7 +165,19 @@ pub fn is_library(route: str) -> bool {
     route == "history" || route == "favorites" || route == "continue"
 }
 
+pub fn is_library_room(route: str) -> bool {
+    is_library(route) || route == "calendar"
+}
+
+pub fn is_grid(route: str) -> bool {
+    catalog(route) || is_library(route) || route == "shelf"
+}
+
 pub fn catalog(route: str) -> bool { route == "movie" || route == "series" }
+
+pub fn library_route(route: str) -> bool {
+    route == "library" || is_library_room(route)
+}
 
 pub fn clock(seconds: u64) -> str {
     let rest = seconds % 60
@@ -132,20 +206,33 @@ pub fn quality_label(q: u64) -> str {
     match q { 1 => "4K", 2 => "1080p", 3 => "720p", _ => "Any quality" }
 }
 
-pub fn rank(mut items: Vec<Item>, q: u64) {
-    if q == 0 { return }
-    let label = quality_label(q)
-    items.sort_by_key { x =>
-        let name = "${x.title} ${x.description}"
-        !(name.contains(label) || (q == 1 && (name.contains("2160") || name.contains("4k"))))
-    }
+pub fn safety_label(v: u64) -> str {
+    match v { 1 => "Strict", 2 => "Off", _ => "Balanced" }
 }
 
-test "preserve add-on order within the preferred resolution" {
-    let items: Vec<Item> = [Item { title: "720p" }, Item { title: "HD 1080p" }, Item { title: "1080p" }]
-    rank(mut items, 2)
-    assert items[0].title == "HD 1080p"
-    assert items[2].title == "720p"
+pub fn cache_limit_label(mb: u64) -> str {
+    if mb == 0 { return "Unlimited" }
+    if mb % 1024 == 0 { return "${mb / 1024} GB" }
+    "$mb MB"
+}
+
+pub fn next_cache_limit(mb: u64) -> u64 {
+    let choices: Vec<u64> = [0, 512, 1024, 2048, 5120, 10240]
+    for i in 0..choices.len() {
+        if choices[i] == mb {
+            return choices[(i + 1) % choices.len()]
+        }
+    }
+    2048
+}
+
+pub fn rank_prefs(prefs: Preferences) -> RankPrefs {
+    let safety = match prefs.safety {
+        1 => Safety.Strict,
+        2 => Safety.Off,
+        _ => Safety.Balanced,
+    }
+    RankPrefs { resolution: prefs.quality, safety: safety, prefer_cached: true }
 }
 
 test "progress and international titles" {
@@ -165,6 +252,13 @@ test "excerpt ends between words when there is room" {
 test "settings and titles saved before the artwork update still open" {
     let prefs = std.json.decode<Preferences>("{\"light\":true,\"autoplay\":true,\"quality\":2}")?
     assert prefs.light && prefs.quality == 2 && !prefs.reduce_motion
+    assert prefs.safety == 0 && prefs.cache_limit_mb == 2048
+    assert safety_label(0) == "Balanced" && safety_label(1) == "Strict" && safety_label(2) == "Off"
+    assert cache_limit_label(0) == "Unlimited" && cache_limit_label(2048) == "2 GB" && cache_limit_label(512) == "512 MB"
+    assert next_cache_limit(0) == 512 && next_cache_limit(10240) == 0 && next_cache_limit(123) == 2048
+    assert rank_prefs(prefs).resolution == 2 && rank_prefs(prefs).safety == Safety.Balanced
+    assert rank_prefs(Preferences { safety: 1 }).safety == Safety.Strict
+    assert rank_prefs(Preferences { safety: 2 }).safety == Safety.Off
     let item = std.json.decode<Item>("{\"key\":\"one\",\"title\":\"Old\",\"type\":\"movie\",\"id\":\"\",\"poster\":\"\",\"description\":\"\",\"year\":\"\",\"source\":\"\",\"index\":-1,\"url\":\"\",\"genres\":[]}")?
     assert item.title == "Old" && item.backdrop.is_empty()
 }

@@ -285,3 +285,269 @@ test "persistence and actions work offline with installed manifests" {
         assert empty.len() == 0
     }
 }
+
+test "manifest parsing understands object resources, per-resource types and full catalog metadata" {
+    let text = "{\"id\":\"shape.addon\",\"name\":\"Shapes\",\"description\":\"All shapes\",\"resources\":[\"catalog\",{\"name\":\"meta\",\"types\":[\"series\"],\"idPrefixes\":[\"kitsu\"]},{\"name\":\"stream\",\"types\":[\"movie\",\"series\"],\"idPrefixes\":[\"tt\",\"kitsu\"]},\"subtitles\"],\"types\":[\"movie\",\"series\"],\"idPrefixes\":[\"tt\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\",\"name\":\"Popular Movies\",\"genres\":[\"Drama\",\"Action\"],\"extra\":[{\"name\":\"search\",\"options\":[\"prefill\"]},{\"name\":\"genre\",\"isRequired\":true,\"options\":[\"Action\",\"Drama\"]},{\"name\":\"skip\"}],\"extraSupported\":[\"search\",\"genre\",\"skip\"],\"extraRequired\":[\"genre\"]},{\"type\":\"series\",\"id\":\"year\",\"name\":\"New Series\",\"extra\":[{\"name\":\"genre\",\"options\":[\"2024\",\"2025\"],\"isRequired\":true}],\"extraRequired\":[\"genre\"]}]}"
+    let m = parse_manifest(text) ?? default_cinemeta().manifest
+    assert m.resources.len() == 4
+    assert m.resources.contains("meta") && m.resources.contains("stream")
+    assert supports_resource(m, "meta", "series", "kitsu:1")
+    assert !supports_resource(m, "meta", "movie", "tt1")
+    assert !supports_resource(m, "meta", "series", "tt1")
+    assert supports_resource(m, "stream", "movie", "tt1")
+    assert supports_resource(m, "stream", "series", "kitsu:9")
+    assert !supports_resource(m, "stream", "movie", "abc")
+    assert supports_resource(m, "catalog", "movie", "")
+    assert supports_resource(m, "subtitles", "movie", "tt1")
+    assert !supports_resource(m, "subtitles", "movie", "abc")
+    assert m.catalogs.len() == 2
+    let pop = m.catalogs[0]
+    assert pop.name == "Popular Movies"
+    assert pop.r#type == "movie" && pop.id == "top"
+    assert pop.genres.len() == 2 && pop.genres[0] == "Drama"
+    assert pop.supports_search
+    assert pop.requires_extra
+    assert pop.extras.len() == 3
+    assert pop.extras[0].name == "search" && pop.extras[0].options.len() == 1
+    assert pop.extras[0].options[0] == "prefill"
+    assert pop.extras[1].name == "genre" && pop.extras[1].is_required
+    assert pop.extras[1].options.len() == 2 && pop.extras[1].options[1] == "Drama"
+    assert pop.extras[2].name == "skip" && !pop.extras[2].is_required
+    assert pop.extra_supported.len() == 3
+    assert pop.extra_required.len() == 1 && pop.extra_required[0] == "genre"
+    let year = m.catalogs[1]
+    assert year.name == "New Series" && year.requires_extra && !year.supports_search
+    assert year.extras.len() == 1 && year.extras[0].options[0] == "2024"
+
+    let legacy_text = "{\"id\":\"legacy.addon\",\"name\":\"Legacy\",\"resources\":[{\"name\":\"stream\"}],\"types\":[\"movie\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"legacy\",\"name\":\"Legacy Catalog\",\"extraSupported\":[\"search\",\"genre\"],\"extraRequired\":[\"genre\"]}]}"
+    let legacy = parse_manifest(legacy_text) ?? default_cinemeta().manifest
+    assert legacy.catalogs.len() == 1
+    let lc = legacy.catalogs[0]
+    assert lc.supports_search && lc.requires_extra
+    assert lc.extras.len() == 2
+    assert lc.extras[0].name == "search" && !lc.extras[0].is_required
+    assert lc.extras[1].name == "genre" && lc.extras[1].is_required
+    assert supports_resource(legacy, "stream", "movie", "anything")
+    assert !supports_resource(legacy, "catalog", "movie", "")
+}
+
+test "manifest parsing records malformed resource and catalog entries as warnings" {
+    let text = "{\"id\":\"warn.addon\",\"name\":\"Warn\",\"resources\":[\"stream\",{\"types\":[\"movie\"]},{\"name\":\"catalog\",\"types\":[\"movie\"]}],\"types\":[\"movie\"],\"catalogs\":[{\"type\":\"movie\"},{\"type\":\"movie\",\"id\":\"top\",\"extra\":[{\"isRequired\":true}]}]}"
+    let m = parse_manifest(text) ?? default_cinemeta().manifest
+    assert m.resources.contains("stream") && m.resources.contains("catalog")
+    assert m.parse_warnings.len() == 3
+    assert m.catalogs.len() == 1
+    assert m.catalogs[0].id == "top"
+}
+
+test "catalog extra builder orders manifest extras, required extras, skip pagination and encoding" {
+    let text = "{\"id\":\"browse.addon\",\"name\":\"Browse\",\"resources\":[\"catalog\"],\"types\":[\"movie\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\",\"name\":\"Top\",\"extra\":[{\"name\":\"genre\",\"isRequired\":true,\"options\":[\"Sci-Fi\",\"Ação\"]},{\"name\":\"search\"},{\"name\":\"skip\"}]}]}"
+    let m = parse_manifest(text) ?? default_cinemeta().manifest
+    let catalog = m.catalogs[0]
+    let spec = parse_browse_spec("{\"addon\":\"Browse\",\"catalog\":\"top\",\"genre\":\"Sci-Fi\",\"search\":\"a b&c/d\",\"skip\":100,\"extra\":{\"year\":\"2024\",\"lang\":\"pt-BR\"}}")?
+    let extra = build_catalog_extra(catalog, spec)?
+    assert extra == "genre=Sci-Fi&search=a%20b%26c%2Fd&skip=100&lang=pt-BR&year=2024"
+    let endpoint = endpoint_url("https://host.example/manifest.json", "catalog", "movie", catalog.id, extra)
+    assert endpoint == "https://host.example/catalog/movie/top/genre=Sci-Fi&search=a%20b%26c%2Fd&skip=100&lang=pt-BR&year=2024.json"
+
+    let unicode_spec = parse_browse_spec("{\"genre\":\"Ação & Drama\",\"search\":\"Amélie\",\"skip\":0}")?
+    let unicode_extra = build_catalog_extra(catalog, unicode_spec)?
+    assert unicode_extra == "genre=A%C3%A7%C3%A3o%20%26%20Drama&search=Am%C3%A9lie&skip=0"
+
+    let missing_spec = parse_browse_spec("{\"search\":\"only\"}")?
+    let missing: Result<str, AddonError> = try { .Ok(build_catalog_extra(catalog, missing_spec)?) } catch { AddonError.InvalidInput => .Err(AddonError.InvalidInput), _ => .Err(AddonError.Usage) }
+    assert missing is .Err(AddonError.InvalidInput)
+
+    let empty_spec = parse_browse_spec("{\"genre\":\"  \"}")?
+    let empty: Result<str, AddonError> = try { .Ok(build_catalog_extra(catalog, empty_spec)?) } catch { AddonError.InvalidInput => .Err(AddonError.InvalidInput), _ => .Err(AddonError.Usage) }
+    assert empty is .Err(AddonError.InvalidInput)
+
+    let bad_skip: Result<BrowseSpec, AddonError> = try { .Ok(parse_browse_spec("{\"skip\":-5}")?) } catch { AddonError.InvalidInput => .Err(AddonError.InvalidInput), _ => .Err(AddonError.Usage) }
+    assert bad_skip is .Err(AddonError.InvalidInput)
+    let bad_json: Result<BrowseSpec, AddonError> = try { .Ok(parse_browse_spec("{broken")?) } catch { AddonError.InvalidInput => .Err(AddonError.InvalidInput), _ => .Err(AddonError.Usage) }
+    assert bad_json is .Err(AddonError.InvalidInput)
+
+    let top_only_spec = parse_browse_spec("{\"genre\":\"Drama\",\"extra\":{\"skip\":50,\"search\":\"x\"}}")?
+    let top_only_extra = build_catalog_extra(catalog, top_only_spec)?
+    assert top_only_extra == "genre=Drama&search=x&skip=50"
+}
+
+test "browse request parser accepts top-level arbitrary extras and aliases" {
+    let spec = parse_browse_spec("{\"addon\":\"com.example\",\"catalog\":\"top\",\"search\":\"Dune\",\"genre\":\"Sci-Fi\",\"skip\":10,\"year\":2024,\"extras\":{\"lang\":\"en\",\"flag\":true}}")?
+    assert spec.addon == "com.example" && spec.catalog == "top"
+    assert find_pair(spec.pairs, "search") is .Some(v) && v == "Dune"
+    assert find_pair(spec.pairs, "genre") is .Some(v) && v == "Sci-Fi"
+    assert find_pair(spec.pairs, "skip") is .Some(v) && v == "10"
+    assert find_pair(spec.pairs, "year") is .Some(v) && v == "2024"
+    assert find_pair(spec.pairs, "lang") is .Some(v) && v == "en"
+    assert find_pair(spec.pairs, "flag") is .Some(v) && v == "true"
+    let top_override = parse_browse_spec("{\"skip\":5,\"extra\":{\"skip\":99}}")?
+    assert find_pair(top_override.pairs, "skip") is .Some(v) && v == "5"
+    let aliases = parse_browse_spec("{\"addon_id\":\"a\",\"catalog_id\":\"b\"}")?
+    assert aliases.addon == "a" && aliases.catalog == "b"
+}
+
+test "stream normalization populates seeds, peers, size, filename and cached hints" {
+    let structured = test_json("{\"name\":\"Torrent 1080p\",\"infoHash\":\"0123456789abcdef0123456789abcdef01234567\",\"fileIdx\":0,\"seeders\":42,\"leechers\":7,\"sizeBytes\":123456789,\"filename\":\"top.mkv\",\"cached\":true,\"behaviorHints\":{\"videoSize\":987654321,\"filename\":\"hint.mkv\",\"name\":\"Hint Name\",\"cached\":true}}")
+    let row = normalize_stream(structured, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert row.item.seeds == 42
+    assert row.item.peers == 7
+    assert row.item.size_bytes == 987654321u64
+    assert row.item.filename == "hint.mkv"
+    assert row.item.cached
+    assert row.item.index == 0
+    assert row.item.source.starts_with("magnet:?xt=urn:btih:0123456789abcdef")
+
+    let text_cues = test_json("{\"name\":\"Torrentio 4k\",\"title\":\"Movie\\n👤 32 💾 1.87 GB\\n👥 5\",\"url\":\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\",\"behaviorHints\":{\"name\":\"torrentio-file.mkv\"}}")
+    let cue_row = normalize_stream(text_cues, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert cue_row.item.seeds == 32
+    assert cue_row.item.peers == 5
+    assert cue_row.item.size_bytes == 2007897210u64
+    assert cue_row.item.filename == "torrentio-file.mkv"
+    assert !cue_row.item.cached
+
+    let labeled = test_json("{\"name\":\"Direct 720p\",\"title\":\"Seeders: 12 | Peers: 3 | 700 MB\",\"url\":\"https://cdn.example/v.mp4\",\"cached\":\"false\"}")
+    let labeled_row = normalize_stream(labeled, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert labeled_row.item.seeds == 12
+    assert labeled_row.item.peers == 3
+    assert labeled_row.item.size_bytes == 734003200u64
+    assert labeled_row.item.filename == ""
+    assert !labeled_row.item.cached
+
+    let defaults = test_json("{\"name\":\"Plain 480p\",\"url\":\"https://cdn.example/sd.mp4\"}")
+    let default_row = normalize_stream(defaults, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert default_row.item.seeds == -1 && default_row.item.peers == -1
+    assert default_row.item.size_bytes == 0u64 && default_row.item.filename == "" && !default_row.item.cached
+
+    let compact = test_json("{\"name\":\"Compact\",\"title\":\"S: 9 P: 4\",\"url\":\"https://cdn.example/x.mp4\"}")
+    let compact_row = normalize_stream(compact, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert compact_row.item.seeds == 9 && compact_row.item.peers == 4
+
+    let cached_hint = test_json("{\"name\":\"Cached\",\"url\":\"https://cdn.example/c.mp4\",\"behaviorHints\":{\"cached\":true,\"videoSize\":\"2.5 GB\",\"filename\":\"cached.mp4\"}}")
+    let cached_row = normalize_stream(cached_hint, "tag") ?? StreamRow { item: Item {}, score: 0, identity: "", seq: 0 }
+    assert cached_row.item.cached
+    assert cached_row.item.size_bytes == 2684354560u64
+    assert cached_row.item.filename == "cached.mp4"
+    assert parse_size_hint("512 MB") == 536870912u64
+    assert parse_size_hint("1024") == 1024u64
+}
+
+test "catalog summaries and diagnostics work offline for multiple addons and catalogs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs_addons_report_tests")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let first_manifest = "{\"id\":\"first.addon\",\"name\":\"First\",\"description\":\"Catalogs\",\"resources\":[\"catalog\",{\"name\":\"meta\",\"types\":[\"movie\"],\"idPrefixes\":[\"tt\"]}],\"types\":[\"movie\",\"series\"],\"idPrefixes\":[\"tt\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\",\"name\":\"Popular\",\"genres\":[\"Action\"],\"extra\":[{\"name\":\"genre\",\"options\":[\"Action\",\"Drama\"]},{\"name\":\"search\"},{\"name\":\"skip\"}],\"extraSupported\":[\"genre\",\"search\",\"skip\"]},{\"type\":\"movie\",\"id\":\"year\",\"name\":\"New\",\"extra\":[{\"name\":\"year\",\"options\":[\"2024\",\"2025\"],\"isRequired\":true}],\"extraRequired\":[\"year\"]},{\"type\":\"series\",\"id\":\"top\",\"name\":\"Shows\",\"extra\":[{\"name\":\"search\"}]}]}"
+        let second_manifest = "{\"id\":\"second.addon\",\"name\":\"Second\",\"description\":\"Subtitles\",\"resources\":[\"subtitles\"],\"types\":[\"movie\"],\"idPrefixes\":[\"tt\"],\"catalogs\":[]}"
+        let m1 = parse_manifest(first_manifest) ?? default_cinemeta().manifest
+        let m2 = parse_manifest(second_manifest) ?? default_cinemeta().manifest
+        let addons = Vec.new<Addon>()
+        addons.push(Addon { url: "https://first.example/manifest.json", manifest: m1 })
+        addons.push(Addon { url: "https://second.example/manifest.json", manifest: m2 })
+        save_addons(dir, addons)?
+
+        let infos = catalogs_report(dir, "").ok() ?? []
+        assert infos.len() == 3
+        assert infos[0].addon_id == "first.addon" && infos[0].addon_name == "First"
+        assert infos[0].addon_url == "https://first.example/manifest.json"
+        assert infos[0].r#type == "movie" && infos[0].id == "top" && infos[0].name == "Popular"
+        assert infos[0].search && infos[0].genre
+        assert infos[0].other_extras.len() == 1 && infos[0].other_extras[0] == "skip"
+        assert infos[0].required_extras.len() == 0
+        assert infos[0].extras.len() == 3
+        assert infos[0].extras[0].name == "genre" && infos[0].extras[0].options.len() == 2
+        assert infos[1].id == "year" && infos[1].name == "New"
+        assert !infos[1].search && !infos[1].genre
+        assert infos[1].other_extras.len() == 1 && infos[1].other_extras[0] == "year"
+        assert infos[2].search && infos[2].r#type == "series" && !infos[2].genre
+        let filtered = catalogs_report(dir, "Second").ok() ?? []
+        assert filtered.len() == 0
+        let filtered_first = catalogs_report(dir, "first.addon").ok() ?? []
+        assert filtered_first.len() == 3
+
+        let diagnostics = diagnose_report(dir).ok() ?? []
+        assert diagnostics.len() == 2
+        let d1 = diagnostics[0]
+        assert d1.id == "first.addon" && d1.name == "First"
+        assert d1.ok && d1.warnings.len() == 0
+        assert d1.catalog_count == 3
+        assert d1.resources.len() == 2
+        assert d1.resources[1].name == "meta"
+        assert d1.resources[1].types.len() == 1 && d1.resources[1].types[0] == "movie"
+        assert d1.resources[1].id_prefixes[0] == "tt"
+        assert d1.missing_resources.contains("stream") && d1.missing_resources.contains("subtitles")
+        assert !d1.missing_resources.contains("catalog")
+        let d2 = diagnostics[1]
+        assert d2.id == "second.addon" && d2.ok
+        assert d2.missing_resources.contains("catalog") && d2.missing_resources.contains("meta") && d2.missing_resources.contains("stream")
+        assert !d2.missing_resources.contains("subtitles")
+
+        let encoded_catalogs = execute_json(dir, "catalogs", "", "")?
+        assert encoded_catalogs.contains("\"addon_id\":\"first.addon\"")
+        assert encoded_catalogs.contains("\"search\":true")
+        assert encoded_catalogs.contains("\"options\":[\"Action\",\"Drama\"]")
+        let encoded_diag = execute_json(dir, "doctor", "", "")?
+        assert encoded_diag.contains("\"ok\":true")
+        assert encoded_diag.contains("\"missing_resources\":")
+
+        let bad_browse_type = execute(dir, "browse", "tv", "{}")
+        assert bad_browse_type is .Err(AddonError.InvalidInput)
+        let bad_browse_json = execute(dir, "browse", "movie", "{broken")
+        assert bad_browse_json is .Err(AddonError.InvalidInput)
+        let bad_browse_addon = execute(dir, "browse", "movie", "{\"addon\":\"missing\"}")
+        assert bad_browse_addon is .Err(AddonError.InvalidInput)
+
+        // Home inventory starts with Cinemeta even without installed add-ons and
+        // keeps it alongside third-party catalog add-ons.
+        let empty_td = std.r#test.TempDir.with_prefix("bs_addons_home_empty")?
+        defer std.r#test.TempDir.close_quiet(move empty_td)
+        let empty_catalogs = home_catalogs_report(empty_td.path().clone()).ok() ?? []
+        assert empty_catalogs.len() == 2
+        assert empty_catalogs[0].addon_id == "com.linvo.cinemeta"
+        let home_catalogs = home_catalogs_report(dir).ok() ?? []
+        assert home_catalogs.len() == 5
+        assert home_catalogs[0].addon_id == "com.linvo.cinemeta"
+        assert home_catalogs[3].addon_id == "first.addon"
+        let missing_required = execute(dir, "browse", "movie", "{\"addon\":\"first.addon\",\"catalog\":\"year\"}")
+        assert missing_required is .Err(AddonError.InvalidInput)
+    }
+}
+
+test "diagnostics flag unknown resources, undeclared types and incompatible catalogs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs_addons_diag_tests")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let manifest = "{\"id\":\"warn.addon\",\"name\":\"Warn\",\"resources\":[{\"name\":\"stream\",\"types\":[\"series\"],\"idPrefixes\":[\"kitsu\"]},{\"name\":\"teleport\",\"types\":[\"movie\"]},{\"name\":\"catalog\",\"types\":[\"series\"]}],\"types\":[\"movie\"],\"idPrefixes\":[\"tt\"],\"catalogs\":[{\"type\":\"movie\",\"id\":\"top\"}]}"
+        let m = parse_manifest(manifest) ?? default_cinemeta().manifest
+        let addons = Vec.new<Addon>()
+        addons.push(Addon { url: "https://warn.example/manifest.json", manifest: m })
+        save_addons(dir, addons)?
+        let diagnostics = diagnose_report(dir).ok() ?? []
+        assert diagnostics.len() == 1
+        let d = diagnostics[0]
+        assert !d.ok && d.warnings.len() >= 3
+        assert d.warnings.contains("unknown resource: teleport")
+        assert d.warnings.contains("resource stream declares type series not in manifest types")
+        assert d.warnings.contains("catalog top is not served by a compatible catalog resource for movie")
+        assert d.resources[0].supported && !d.resources[1].supported
+    }
+}
+
+test "custom camelCase extras preserve manifest key names and match case-insensitively" {
+    let text = "{\"id\":\"camel.addon\",\"name\":\"Camel\",\"resources\":[\"catalog\"],\"types\":[\"series\"],\"catalogs\":[{\"type\":\"series\",\"id\":\"last-videos\",\"name\":\"Last videos\",\"extra\":[{\"name\":\"lastVideosIds\",\"isRequired\":true,\"optionsLimit\":100}],\"extraSupported\":[\"lastVideosIds\"],\"extraRequired\":[\"lastVideosIds\"]}]}"
+    let m = parse_manifest(text) ?? default_cinemeta().manifest
+    let c = m.catalogs[0]
+    assert c.extras[0].name == "lastVideosIds"
+    assert c.extra_supported[0] == "lastVideosIds"
+    assert c.extra_required[0] == "lastVideosIds"
+    let info = catalog_info_from(default_cinemeta(), c)
+    assert info.other_extras[0] == "lastVideosIds"
+    assert info.required_extras[0] == "lastVideosIds"
+    let spec = parse_browse_spec("{\"extra\":{\"lastVideosIds\":\"tt1,tt2\"}}")?
+    let extra = build_catalog_extra(c, spec)?
+    assert extra == "lastVideosIds=tt1%2Ctt2"
+    let lower_spec = parse_browse_spec("{\"extra\":{\"lastvideosids\":\"tt1\"}}")?
+    let lower_extra = build_catalog_extra(c, lower_spec)?
+    assert lower_extra == "lastVideosIds=tt1"
+}

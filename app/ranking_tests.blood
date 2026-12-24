@@ -1,0 +1,646 @@
+namespace app
+
+priv fn rk_check_labels(badges: Vec<str>, expected: [str]) {
+    assert badges.len() == expected.len()
+    for i in 0..expected.len() {
+        assert badges[i] == expected[i]
+    }
+}
+
+priv fn rk_check_titles(items: Vec<Item>, expected: [str]) {
+    assert items.len() == expected.len()
+    for i in 0..expected.len() {
+        assert items[i].title == expected[i]
+    }
+}
+
+priv fn rk_check_keys(items: Vec<Item>, expected: [str]) {
+    assert items.len() == expected.len()
+    for i in 0..expected.len() {
+        assert items[i].key == expected[i]
+    }
+}
+
+priv fn rk_check_present(items: Vec<Item>, title: str) {
+    let found = false
+    for item in items {
+        if item.title == title { found = true }
+    }
+    assert found
+}
+
+test "ranking inspect parses a full release and emits compact badges" {
+    let item = Item {
+        title: "Dune Part Two",
+        filename: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HDR10+.Dolby.Vision.TrueHD.Atmos.7.1.x265-FGT.mkv",
+        description: "4.2 GB",
+    }
+    let ins = inspect_stream(item)
+    assert ins.resolution == "4K"
+    assert ins.resolution_rank == 5
+    assert ins.source == "Remux"
+    assert ins.codec == "x265"
+    assert ins.hdr == "Dolby Vision"
+    assert ins.audio == "Atmos"
+    assert ins.size_bytes == 4_509_715_660
+    assert ins.seeds == -1
+    assert ins.peers == -1
+    assert ins.cached == false
+    assert ins.language == ""
+    assert ins.rejected == false
+    assert ins.reject_reason == ""
+    assert ins.score > 0
+    rk_check_labels(ins.badges, ["4K", "Remux", "DV", "x265", "Atmos", "4.2 GB"])
+}
+
+test "ranking inspect parses dotted web release and dedupes badges" {
+    let web = inspect_stream(Item {
+        filename: "Show.S01E01.1080p.WEB.DL.DDP5.1.H.264-NTb.mkv",
+    })
+    assert web.resolution == "1080p"
+    assert web.resolution_rank == 3
+    assert web.source == "WEB-DL"
+    assert web.codec == "x264"
+    assert web.audio == "DD+"
+    assert web.hdr == ""
+    rk_check_labels(web.badges, ["1080p", "WEB-DL", "x264", "DD+"])
+
+    let doubled = inspect_stream(Item {
+        filename: "Film.2020.1080p.1080p.BluRay.BluRay.x264.x264.mkv",
+    })
+    rk_check_labels(doubled.badges, ["1080p", "BluRay", "x264"])
+}
+
+test "ranking parses all resolution labels and explicit tags win" {
+    assert inspect_stream(Item { filename: "A.4320p.mkv" }).resolution == "8K"
+    assert inspect_stream(Item { filename: "A.4320p.mkv" }).resolution_rank == 5
+    assert inspect_stream(Item { filename: "A.4320.mkv" }).resolution == "8K"
+    assert inspect_stream(Item { filename: "A.8K.mkv" }).resolution == "8K"
+    assert inspect_stream(Item { filename: "A.2160p.mkv" }).resolution == "4K"
+    assert inspect_stream(Item { filename: "A.2160i.mkv" }).resolution == "4K"
+    assert inspect_stream(Item { filename: "A.2160.mkv" }).resolution == "4K"
+    assert inspect_stream(Item { filename: "A.4K.mkv" }).resolution == "4K"
+    assert inspect_stream(Item { filename: "A.UHD.mkv" }).resolution == "4K"
+    assert inspect_stream(Item { filename: "A.1440p.mkv" }).resolution == "1440p"
+    assert inspect_stream(Item { filename: "A.1440p.mkv" }).resolution_rank == 4
+    assert inspect_stream(Item { filename: "A.1440.mkv" }).resolution == "1440p"
+    assert inspect_stream(Item { filename: "A.1080p.mkv" }).resolution == "1080p"
+    assert inspect_stream(Item { filename: "A.1080i.mkv" }).resolution == "1080p"
+    assert inspect_stream(Item { filename: "A.1080.mkv" }).resolution == "1080p"
+    assert inspect_stream(Item { filename: "A.1920x1080.mkv" }).resolution == "1080p"
+    assert inspect_stream(Item { filename: "A.720p.mkv" }).resolution == "720p"
+    assert inspect_stream(Item { filename: "A.720p.mkv" }).resolution_rank == 2
+    assert inspect_stream(Item { filename: "A.720.mkv" }).resolution == "720p"
+    assert inspect_stream(Item { filename: "A.576p.mkv" }).resolution == "576p"
+    assert inspect_stream(Item { filename: "A.576.mkv" }).resolution == "576p"
+    assert inspect_stream(Item { filename: "A.576p.mkv" }).resolution_rank == 1
+    assert inspect_stream(Item { filename: "A.480p.mkv" }).resolution == "480p"
+    assert inspect_stream(Item { filename: "A.480.mkv" }).resolution == "480p"
+    assert inspect_stream(Item { filename: "A.360p.mkv" }).resolution == "360p"
+    assert inspect_stream(Item { filename: "A.360.mkv" }).resolution == "360p"
+    assert inspect_stream(Item { filename: "A.SD.mkv" }).resolution == "SD"
+    assert inspect_stream(Item { filename: "A.SD.mkv" }).resolution_rank == 1
+    assert inspect_stream(Item { filename: "A.4Kids.mkv" }).resolution == ""
+    assert inspect_stream(Item { filename: "A.1440minutes.mkv" }).resolution == ""
+    // Bare 4K/UHD markers cannot override an explicit p/i resolution.
+    assert inspect_stream(Item {
+        filename: "A.4K.Remaster.1080p.BluRay.x264",
+    }).resolution == "1080p"
+    assert inspect_stream(Item {
+        title: "Movie 4K UHD",
+        filename: "Movie.720p.WEB-DL.x264",
+    }).resolution == "720p"
+}
+
+test "ranking parses sources, codecs, hdr and audio variants" {
+    let remux = inspect_stream(Item { filename: "A.2160p.REMUX.HEVC.DTS-HD.MA.5.1" })
+    assert remux.source == "Remux"
+    assert remux.codec == "x265"
+    assert remux.audio == "DTS-HD"
+    assert inspect_stream(Item { filename: "A.1080p.Blu-Ray.x264" }).source == "BluRay"
+    assert inspect_stream(Item { filename: "A.1080p.BDRip.x264" }).source == "BluRay"
+    assert inspect_stream(Item { filename: "A.1080p.WEBRip.x264" }).source == "WEBRip"
+    assert inspect_stream(Item { filename: "A.720p.HDTV.x264" }).source == "HDTV"
+    assert inspect_stream(Item { filename: "A.720p.HDTVRip.x264" }).source == "HDTV"
+    assert inspect_stream(Item { filename: "A.480p.DVDRip.XviD" }).source == "DVDRip"
+
+    assert inspect_stream(Item { filename: "A.1080p.HEVC" }).codec == "x265"
+    assert inspect_stream(Item { filename: "A.1080p.H.265" }).codec == "x265"
+    assert inspect_stream(Item { filename: "A.1080p.AV1" }).codec == "AV1"
+    assert inspect_stream(Item { filename: "A.1080p.H.264" }).codec == "x264"
+    assert inspect_stream(Item { filename: "A.1080p.H264" }).codec == "x264"
+    assert inspect_stream(Item { filename: "A.1080p.XviD" }).codec == ""
+    assert inspect_stream(Item { filename: "A.1080p.x2650" }).codec == ""
+
+    let dv = inspect_stream(Item { filename: "A.1080p.Dolby.Vision.HDR10+.x265" })
+    assert dv.hdr == "Dolby Vision"
+    assert dv.badges.contains("DV")
+    let hdr10p = inspect_stream(Item { filename: "A.1080p.HDR10+.x265" })
+    assert hdr10p.hdr == "HDR10+"
+    assert hdr10p.badges.contains("HDR10+")
+    let hdr10 = inspect_stream(Item { filename: "A.1080p.HDR10.x265" })
+    assert hdr10.hdr == "HDR10"
+    assert hdr10.badges.contains("HDR")
+    let hdr = inspect_stream(Item { filename: "A.1080p.HDR.x265" })
+    assert hdr.hdr == "HDR"
+    let dvrip = inspect_stream(Item { filename: "A.480p.DVDRip.XviD" })
+    assert dvrip.hdr == ""
+    assert !dvrip.badges.contains("DV")
+
+    assert inspect_stream(Item { filename: "A.TrueHD.7.1" }).audio == "TrueHD"
+    assert inspect_stream(Item { filename: "A.DTS.5.1" }).audio == "DTS"
+    assert inspect_stream(Item { filename: "A.DDP5.1" }).audio == "DD+"
+    assert inspect_stream(Item { filename: "A.DD+.5.1" }).audio == "DD+"
+    assert inspect_stream(Item { filename: "A.EAC3" }).audio == "DD+"
+    assert inspect_stream(Item { filename: "A.AC3" }).audio == "AC3"
+    assert inspect_stream(Item { filename: "A.AC-3" }).audio == "AC3"
+    assert inspect_stream(Item { filename: "A.AAC2.0" }).audio == "AAC"
+    assert inspect_stream(Item { filename: "A.Atmos" }).audio == "Atmos"
+    assert inspect_stream(Item { filename: "A.Opus" }).audio == ""
+}
+
+test "ranking parses size hints and structured size wins" {
+    assert inspect_stream(Item { description: "4.2 GB" }).size_bytes == 4_509_715_660
+    rk_check_labels(inspect_stream(Item { description: "4.2 GB" }).badges, ["4.2 GB"])
+    assert inspect_stream(Item { description: "700 MiB" }).size_bytes == 734_003_200
+    assert inspect_stream(Item { description: "1.5GB" }).size_bytes == 1_610_612_736
+    assert inspect_stream(Item { description: "512 MB" }).size_bytes == 536_870_912
+    assert inspect_stream(Item { description: "2 TiB" }).size_bytes == 2_199_023_255_552
+    assert inspect_stream(Item { description: "100 KB" }).size_bytes == 102_400
+    assert inspect_stream(Item { title: "4.2 GB" }).size_bytes == 4_509_715_660
+    assert inspect_stream(Item { url: "https://cdn.test/file?size=1.5GB" }).size_bytes == 1_610_612_736
+    assert inspect_stream(Item {
+        size_bytes: 123_456_789,
+        description: "9.9 GB",
+    }).size_bytes == 123_456_789
+    assert inspect_stream(Item { description: "1.5 Mbps" }).size_bytes == 0
+    assert inspect_stream(Item { description: "1080p 5.1 x264" }).size_bytes == 0
+}
+
+test "ranking parses seeds and peers from labels, text and emoji" {
+    let emoji = inspect_stream(Item { description: "👤 42" })
+    assert emoji.seeds == 42
+    assert emoji.peers == -1
+    rk_check_labels(emoji.badges, ["42 seeds"])
+
+    let instant = inspect_stream(Item { description: "👤 128 ⚡" })
+    assert instant.seeds == 128
+    assert instant.cached
+    rk_check_labels(instant.badges, ["128 seeds", "Cached"])
+
+    let listed = inspect_stream(Item { description: "seeders: 1,234 peers: 56" })
+    assert listed.seeds == 1234
+    assert listed.peers == 56
+    rk_check_labels(listed.badges, ["1234 seeds"])
+
+    let before = inspect_stream(Item { description: "12 seeds 3 peers" })
+    assert before.seeds == 12 && before.peers == 3
+    let after = inspect_stream(Item { description: "seeds 17 peers 4" })
+    assert after.seeds == 17 && after.peers == 4
+    let slashed = inspect_stream(Item { description: "S: 25 / P: 8" })
+    assert slashed.seeds == 25 && slashed.peers == 8
+    let compact = inspect_stream(Item { description: "S:25 P:8" })
+    assert compact.seeds == 25 && compact.peers == 8
+    let leech = inspect_stream(Item { description: "12 seeders 7 leechers" })
+    assert leech.seeds == 12 && leech.peers == 7
+    let suffix = inspect_stream(Item { description: "S: 1k" })
+    assert suffix.seeds == 1000
+    assert inspect_stream(Item { description: "👤: 12" }).seeds == 12
+
+    let group = inspect_stream(Item { description: "👥 9" })
+    assert group.seeds == -1
+    assert group.peers == 9
+    rk_check_labels(group.badges, ["9 peers"])
+
+    let no_count = inspect_stream(Item { description: "Sunflower Seeds (2024)" })
+    assert no_count.seeds == -1
+    assert no_count.peers == -1
+    rk_check_labels(no_count.badges, [])
+
+    // Structured values win even when they are zero; missing ones fall back to text.
+    let mixed = inspect_stream(Item {
+        seeds: 0,
+        description: "seeds: 99 peers: 7",
+    })
+    assert mixed.seeds == 0
+    assert mixed.peers == 7
+    let both = inspect_stream(Item {
+        seeds: 5,
+        peers: 2,
+        description: "seeds: 99 peers: 77",
+    })
+    assert both.seeds == 5
+    assert both.peers == 2
+}
+
+test "ranking parses cached hints without title noise" {
+    assert inspect_stream(Item { cached: true }).cached
+    rk_check_labels(inspect_stream(Item { cached: true }).badges, ["Cached"])
+    assert inspect_stream(Item { description: "⚡ 4K" }).cached
+    assert inspect_stream(Item { description: "cached stream" }).cached
+    assert inspect_stream(Item { description: "Instant play" }).cached
+    assert inspect_stream(Item { source: "Real-Debrid" }).cached
+    assert inspect_stream(Item { description: "[RD] 1080p" }).cached
+    assert inspect_stream(Item { description: "[AD] 1080p" }).cached
+    assert inspect_stream(Item { filename: "Movie.2020.1080p.[RD].x264" }).cached
+    assert inspect_stream(Item { source: "RD" }).cached
+    assert inspect_stream(Item { source: "AD" }).cached
+    assert inspect_stream(Item { description: "RD ready 1080p" }).cached
+    assert inspect_stream(Item { title: "Cached" }).cached
+
+    assert !inspect_stream(Item { title: "Instant Family" }).cached
+    assert !inspect_stream(Item {
+        title: "Instant Family",
+        filename: "Instant.Family.2018.1080p.BluRay.x264",
+    }).cached
+    assert !inspect_stream(Item { title: "RD" }).cached
+    assert !inspect_stream(Item { description: "AD 2024" }).cached
+    assert !inspect_stream(Item { filename: "Movie.2020.1080p.AD.2024.x264" }).cached
+}
+
+test "ranking parses language hints and keeps titles clean" {
+    let fr = inspect_stream(Item { filename: "Movie.2020.VOSTFR.1080p.WEB-DL" })
+    assert fr.language == "VOSTFR"
+    assert fr.badges.contains("VOSTFR")
+    assert inspect_stream(Item { filename: "Movie.2020.TRUEFRENCH.1080p" }).language == "TrueFrench"
+    assert inspect_stream(Item { filename: "Movie.2020.SUBFRENCH.1080p" }).language == "SubFrench"
+    assert inspect_stream(Item { filename: "Movie.2020.FRENCH.1080p" }).language == "French"
+    assert inspect_stream(Item { filename: "Movie.2020.MULTI.1080p" }).language == "Multi"
+    assert inspect_stream(Item { description: "DUAL AUDIO" }).language == "Dual Audio"
+    assert inspect_stream(Item { description: "multi-audio" }).language == "Multi Audio"
+    assert inspect_stream(Item { filename: "Movie.2020.SPANISH.720p" }).language == "Spanish"
+    assert inspect_stream(Item { title: "The French Connection" }).language == ""
+    assert inspect_stream(Item {
+        title: "French Exit",
+        filename: "French.Exit.2020.1080p.BluRay.x264",
+    }).language == ""
+    assert inspect_stream(Item {
+        title: "The Italian Job",
+        filename: "The.Italian.Job.2003.1080p.BluRay.x264",
+    }).language == ""
+}
+
+test "ranking safety modes filter cams, fakes, junk and adult content" {
+    let items: Vec<Item> = [
+        Item { key: "good", title: "Good Movie", filename: "Good.Movie.2024.1080p.BluRay.x265" },
+        Item { key: "cam", title: "Cam Movie", filename: "Cam.Movie.2024.HDCAM.x264" },
+        Item { key: "ts", title: "TS Movie", filename: "TS.Movie.2024.1080p.HDTS.x264" },
+        Item { key: "telecine", title: "Telecine Movie", filename: "Telecine.Movie.2024.TELECINE.720p" },
+        Item { key: "fake", title: "Fake Movie", filename: "Fake.Movie.2024.1080p.BluRay.x265" },
+        Item { key: "scam", title: "Scam Movie", filename: "Scam.Movie.2024.1080p.BluRay.x265" },
+        Item { key: "spam", title: "Spam Movie", filename: "Spam.Movie.2024.1080p.BluRay.x265" },
+        Item { key: "malware", title: "Malware Movie", filename: "Malware.Movie.2024.1080p.BluRay.x265" },
+        Item { key: "password", title: "Password Movie", filename: "Password.Movie.2024.1080p.BluRay.x265" },
+        Item { key: "adult", title: "Adult Movie", filename: "Adult.Movie.2024.1080p.BluRay.x265" },
+        Item { key: "pdf", title: "PDF Movie", filename: "PDF.Movie.2024.1080p.BluRay.x265" },
+        Item { key: "ubuntu", title: "Ubuntu ISO", filename: "Ubuntu.24.04.Desktop.iso" },
+    ]
+
+    let strict = rank_streams(mut items, RankPrefs { safety: .Strict })
+    rk_check_keys(strict, ["good"])
+
+    let balanced = rank_streams(mut items, RankPrefs { safety: .Balanced })
+    assert balanced.len() == 5
+    rk_check_present(balanced, "Good Movie")
+    rk_check_present(balanced, "Password Movie")
+    rk_check_present(balanced, "Adult Movie")
+    rk_check_present(balanced, "PDF Movie")
+    rk_check_present(balanced, "Ubuntu ISO")
+
+    let off = rank_streams(mut items, RankPrefs { safety: .Off })
+    assert off.len() == 12
+
+    let cam = inspect_stream(Item { filename: "Cam.Movie.2024.HDCAM.x264" })
+    assert cam.rejected
+    assert cam.reject_reason == "cam release"
+    assert cam.source == "CAM"
+
+    let telesync = inspect_stream(Item { filename: "TS.Movie.2024.1080p.HDTS.x264" })
+    assert telesync.rejected
+    assert telesync.reject_reason == "cam release"
+    assert telesync.source == "Telesync"
+
+    let telecine = inspect_stream(Item { filename: "Telecine.Movie.2024.TELECINE.720p" })
+    assert telecine.rejected
+    assert telecine.reject_reason == "cam release"
+    assert telecine.source == "Telecine"
+
+    let fake = inspect_stream(Item { filename: "Fake.Movie.2024.1080p" })
+    assert fake.rejected
+    assert fake.reject_reason == "fake or scam"
+
+    let spam = inspect_stream(Item { filename: "Spam.Movie.2024.1080p" })
+    assert spam.rejected
+    assert spam.reject_reason == "spam or malware"
+
+    // Balanced keeps these; Strict removes them.
+    let password = inspect_stream(Item { filename: "Password.Movie.2024.1080p" })
+    assert !password.rejected
+    assert password.reject_reason == ""
+    assert !inspect_stream(Item { filename: "Adult.Movie.2024.1080p" }).rejected
+    assert !inspect_stream(Item { filename: "PDF.Movie.2024.1080p" }).rejected
+    assert !inspect_stream(Item { filename: "Ubuntu.24.04.Desktop.iso" }).rejected
+    assert inspect_stream(Item { filename: "Ubuntu.24.04.Desktop.iso" }).source == ""
+}
+
+test "ranking safety keeps camera, telecinco, TS-in-words and SD classics" {
+    let items: Vec<Item> = [
+        Item { key: "camera", title: "Camera", filename: "Camera.2018.1080p.BluRay.x264" },
+        Item { key: "telecinco", title: "Telecinco", filename: "Telecinco.2020.1080p.HDTV.x264" },
+        Item { key: "nights", title: "Nights", filename: "Nights.2020.720p.WEB-DL.x264" },
+        Item { key: "cats", title: "CATS", filename: "CATS.2019.1080p.BluRay.x264" },
+        Item { key: "sts", title: "S.T.S.", filename: "S.T.S.2020.720p.HDTV.x264" },
+        Item { key: "classic", title: "Classic Film", filename: "Classic.Film.1954.SD.DVDRip.x264" },
+        Item { key: "old", title: "Old Film", filename: "Old.Film.1999.480p.DVDRip.XviD" },
+        Item { key: "crew", title: "Cameraman", description: "A camera crew follows a cameraman." },
+        Item { key: "kids", title: "4Kids", filename: "4Kids.2020.1080p.x264" },
+    ]
+    let strict = rank_streams(mut items, RankPrefs { safety: .Strict })
+    assert strict.len() == 9
+    for item in strict {
+        assert !inspect_stream(item).rejected
+    }
+
+    let camera = inspect_stream(Item {
+        title: "Camera",
+        filename: "Camera.2018.1080p.BluRay.x264",
+    })
+    assert !camera.rejected
+    assert camera.resolution == "1080p"
+    assert camera.source == "BluRay"
+    assert camera.codec == "x264"
+    rk_check_labels(camera.badges, ["1080p", "BluRay", "x264"])
+
+    let classic = inspect_stream(Item { filename: "Classic.Film.1954.SD.DVDRip.x264" })
+    assert !classic.rejected
+    assert classic.resolution == "SD"
+    assert classic.resolution_rank == 1
+    assert classic.source == "DVDRip"
+    assert classic.hdr == ""
+    rk_check_labels(classic.badges, ["SD", "DVDRip", "x264"])
+
+    assert inspect_stream(Item {
+        title: "Cameraman",
+        description: "A camera crew follows a cameraman.",
+    }).rejected == false
+}
+
+test "ranking ranks preferred resolution first then allowed tiers" {
+    let items: Vec<Item> = [
+        Item { title: "A", filename: "A.2160p.BluRay.x264" },
+        Item { title: "B", filename: "B.1080p.BluRay.x264" },
+        Item { title: "C", filename: "C.720p.BluRay.x264" },
+        Item { title: "D", filename: "D.480p.DVDRip.x264" },
+        Item { title: "E", filename: "E.BluRay.x264" },
+    ]
+    let any = rank_streams(mut items, RankPrefs {})
+    rk_check_titles(any, ["A", "B", "C", "D", "E"])
+    let four_k = rank_streams(mut items, RankPrefs { resolution: 1 })
+    rk_check_titles(four_k, ["A", "B", "C", "D", "E"])
+    let hd = rank_streams(mut items, RankPrefs { resolution: 2 })
+    rk_check_titles(hd, ["B", "A", "C", "D", "E"])
+    let small = rank_streams(mut items, RankPrefs { resolution: 3 })
+    rk_check_titles(small, ["C", "A", "B", "D", "E"])
+    let bogus = rank_streams(mut items, RankPrefs { resolution: 99 })
+    rk_check_titles(bogus, ["A", "B", "C", "D", "E"])
+
+    // Resolution preference outranks every lower signal (source, remux, codec).
+    let mixed: Vec<Item> = [
+        Item { title: "FHD", filename: "FHD.1080p.DVDRip.x264" },
+        Item { title: "HD", filename: "HD.720p.BluRay.REMUX.x265.Atmos" },
+    ]
+    let prefer_hd = rank_streams(mut mixed, RankPrefs { resolution: 3 })
+    rk_check_titles(prefer_hd, ["HD", "FHD"])
+    let prefer_fhd = rank_streams(mut mixed, RankPrefs { resolution: 2 })
+    rk_check_titles(prefer_fhd, ["FHD", "HD"])
+    let any_res = rank_streams(mut mixed, RankPrefs {})
+    rk_check_titles(any_res, ["FHD", "HD"])
+}
+
+test "ranking orders source trust after resolution" {
+    let items: Vec<Item> = [
+        Item { title: "R", filename: "R.1080p.REMUX.x264" },
+        Item { title: "B", filename: "B.1080p.BluRay.x264" },
+        Item { title: "W1", filename: "W1.1080p.WEB-DL.x264" },
+        Item { title: "W2", filename: "W2.1080p.WEBRip.x264" },
+        Item { title: "H", filename: "H.1080p.HDTV.x264" },
+        Item { title: "D", filename: "D.1080p.DVDRip.x264" },
+        Item { title: "U", filename: "U.1080p.x264" },
+    ]
+    let ranked = rank_streams(mut items, RankPrefs {})
+    rk_check_titles(ranked, ["R", "B", "W1", "W2", "H", "D", "U"])
+}
+
+test "ranking orders hdr, codec and audio after source" {
+    let hdr_items: Vec<Item> = [
+        Item { title: "D", filename: "D.1080p.BluRay.DV.x264" },
+        Item { title: "P", filename: "P.1080p.BluRay.HDR10+.x264" },
+        Item { title: "T", filename: "T.1080p.BluRay.HDR10.x264" },
+        Item { title: "N", filename: "N.1080p.BluRay.x264" },
+    ]
+    let hdr = rank_streams(mut hdr_items, RankPrefs {})
+    rk_check_titles(hdr, ["D", "P", "T", "N"])
+
+    let codec_items: Vec<Item> = [
+        Item { title: "A", filename: "A.1080p.BluRay.AV1" },
+        Item { title: "B", filename: "B.1080p.BluRay.x265" },
+        Item { title: "C", filename: "C.1080p.BluRay.HEVC" },
+        Item { title: "D", filename: "D.1080p.BluRay.x264" },
+        Item { title: "E", filename: "E.1080p.BluRay.H264" },
+        Item { title: "F", filename: "F.1080p.BluRay" },
+    ]
+    let codecs = rank_streams(mut codec_items, RankPrefs {})
+    rk_check_titles(codecs, ["A", "B", "C", "D", "E", "F"])
+
+    let audio_items: Vec<Item> = [
+        Item { title: "A", filename: "A.1080p.BluRay.x265.Atmos" },
+        Item { title: "B", filename: "B.1080p.BluRay.x265.TrueHD" },
+        Item { title: "C", filename: "C.1080p.BluRay.x265.DTS-HD" },
+        Item { title: "D", filename: "D.1080p.BluRay.x265.DTS" },
+        Item { title: "E", filename: "E.1080p.BluRay.x265.DDP5.1" },
+        Item { title: "F", filename: "F.1080p.BluRay.x265.AC3" },
+        Item { title: "G", filename: "G.1080p.BluRay.x265.AAC2.0" },
+        Item { title: "H", filename: "H.1080p.BluRay.x265" },
+    ]
+    let audio = rank_streams(mut audio_items, RankPrefs {})
+    rk_check_titles(audio, ["A", "B", "C", "D", "E", "F", "G", "H"])
+
+    // Source trust beats HDR and codec; HDR and codec beat audio.
+    let mixed: Vec<Item> = [
+        Item { title: "WEB-DL-DV", filename: "A.1080p.WEB-DL.DV.AV1.Atmos" },
+        Item { title: "BluRay-Plain", filename: "B.1080p.BluRay.x264" },
+    ]
+    let by_source = rank_streams(mut mixed, RankPrefs {})
+    rk_check_titles(by_source, ["BluRay-Plain", "WEB-DL-DV"])
+}
+
+test "ranking prefers sane sizes and ignores unknown size" {
+    let items: Vec<Item> = [
+        Item { title: "Sane", filename: "A.1080p.BluRay.x265", description: "4 GB" },
+        Item { title: "Unknown", filename: "B.1080p.BluRay.x265" },
+        Item { title: "Tiny", filename: "C.1080p.BluRay.x265", description: "50 MB" },
+        Item { title: "Huge", filename: "D.1080p.BluRay.x265", description: "500 GB" },
+    ]
+    let ranked = rank_streams(mut items, RankPrefs {})
+    rk_check_titles(ranked, ["Sane", "Unknown", "Tiny", "Huge"])
+}
+
+test "ranking orders seeds, peers and cached boost" {
+    let items: Vec<Item> = [
+        Item { title: "Hundred", filename: "A.1080p.BluRay.x265", description: "seeds: 100" },
+        Item { title: "Twenty", filename: "B.1080p.BluRay.x265", description: "seeds: 20" },
+        Item { title: "Unknown", filename: "C.1080p.BluRay.x265" },
+        Item { title: "One", filename: "D.1080p.BluRay.x265", description: "seeds: 1" },
+        Item { title: "Zero", filename: "E.1080p.BluRay.x265", description: "seeds: 0" },
+    ]
+    let seeded = rank_streams(mut items, RankPrefs {})
+    rk_check_titles(seeded, ["Hundred", "Twenty", "Unknown", "One", "Zero"])
+
+    let peer_items: Vec<Item> = [
+        Item { title: "Lonely", filename: "A.1080p.BluRay.x265", description: "seeds: 20" },
+        Item { title: "Popular", filename: "B.1080p.BluRay.x265", description: "seeds: 20 peers: 100" },
+    ]
+    let by_peers = rank_streams(mut peer_items, RankPrefs {})
+    rk_check_titles(by_peers, ["Popular", "Lonely"])
+
+    let cached_items: Vec<Item> = [
+        Item { title: "Plain", filename: "A.1080p.BluRay.x265", description: "seeds: 20" },
+        Item { title: "Cached", filename: "B.1080p.BluRay.x265", description: "seeds: 20 ⚡" },
+    ]
+    let boosted = rank_streams(mut cached_items, RankPrefs {})
+    rk_check_titles(boosted, ["Cached", "Plain"])
+    let flat = rank_streams(mut cached_items, RankPrefs { prefer_cached: false })
+    rk_check_titles(flat, ["Plain", "Cached"])
+
+    // A single extra seed (or any seed step) outranks the cached tiebreak.
+    let seed_wins: Vec<Item> = [
+        Item { title: "Cached5", filename: "A.1080p.BluRay.x265", description: "seeds: 5 ⚡" },
+        Item { title: "Plain6", filename: "B.1080p.BluRay.x265", description: "seeds: 6" },
+    ]
+    let by_seed = rank_streams(mut seed_wins, RankPrefs {})
+    rk_check_titles(by_seed, ["Plain6", "Cached5"])
+}
+
+test "ranking keeps incoming order for ties and decoys do not disturb it" {
+    let items: Vec<Item> = [
+        Item { key: "l1", title: "l1", filename: "L.720p.HDTV.x264" },
+        Item { key: "t1", title: "t1", filename: "T.1080p.BluRay.x265" },
+        Item { key: "h1", title: "h1", filename: "H.2160p.REMUX.x265" },
+        Item { key: "t2", title: "t2", filename: "T.1080p.BluRay.x265" },
+        Item { key: "t3", title: "t3", filename: "T.1080p.BluRay.x265" },
+        Item { key: "l2", title: "l2", filename: "L.720p.HDTV.x264" },
+    ]
+    let ranked = rank_streams(mut items, RankPrefs {})
+    rk_check_keys(ranked, ["h1", "t1", "t2", "t3", "l1", "l2"])
+
+    let identical: Vec<Item> = [
+        Item { key: "a", title: "Same", filename: "Same.1080p.BluRay.x265" },
+        Item { key: "b", title: "Same", filename: "Same.1080p.BluRay.x265" },
+        Item { key: "c", title: "Same", filename: "Same.1080p.BluRay.x265" },
+    ]
+    let stable = rank_streams(mut identical, RankPrefs { resolution: 2 })
+    rk_check_keys(stable, ["a", "b", "c"])
+}
+
+test "ranking structured fields feed insight and score agrees with order" {
+    let ins = inspect_stream(Item {
+        filename: "A.1080p.BluRay.x265",
+        seeds: 10,
+        peers: 5,
+        size_bytes: 4_294_967_296,
+        cached: true,
+    })
+    assert ins.seeds == 10
+    assert ins.peers == 5
+    assert ins.size_bytes == 4_294_967_296
+    assert ins.cached
+    rk_check_labels(ins.badges, ["1080p", "BluRay", "x265", "4.0 GB", "10 seeds", "Cached"])
+
+    let low = inspect_stream(Item { filename: "A.1080p.DVDRip.x264" })
+    let high = inspect_stream(Item { filename: "A.2160p.REMUX.DV.AV1.Atmos" })
+    assert high.score > low.score
+
+    let items: Vec<Item> = [
+        Item { title: "Low", filename: "A.720p.HDTV.x264" },
+        Item { title: "High", filename: "B.2160p.REMUX.DV.AV1.Atmos" },
+        Item { title: "Mid", filename: "C.1080p.BluRay.x265" },
+    ]
+    let ranked = rank_streams(mut items, RankPrefs {})
+    rk_check_titles(ranked, ["High", "Mid", "Low"])
+    assert inspect_stream(Item { filename: "B.2160p.REMUX.DV.AV1.Atmos" }).score >
+        inspect_stream(Item { filename: "C.1080p.BluRay.x265" }).score
+    assert inspect_stream(Item { filename: "C.1080p.BluRay.x265" }).score >
+        inspect_stream(Item { filename: "A.720p.HDTV.x264" }).score
+}
+
+test "ranking handles sparse, unicode and url-only items" {
+    let empty = inspect_stream(Item {})
+    assert empty.resolution == ""
+    assert empty.resolution_rank == 0
+    assert empty.source == ""
+    assert empty.codec == ""
+    assert empty.hdr == ""
+    assert empty.audio == ""
+    assert empty.size_bytes == 0
+    assert empty.seeds == -1
+    assert empty.peers == -1
+    assert empty.cached == false
+    assert empty.language == ""
+    assert empty.rejected == false
+    assert empty.reject_reason == ""
+    assert empty.badges.is_empty()
+    assert empty.score > 0
+
+    let title_only = inspect_stream(Item { title: "Only A Title" })
+    assert !title_only.rejected
+    assert title_only.badges.is_empty()
+
+    let unicode = inspect_stream(Item {
+        title: "Léon: The Professional",
+        description: "中文影片简介 · 4K HDR Atmos · 👤 12",
+    })
+    assert unicode.resolution == "4K"
+    assert unicode.hdr == "HDR"
+    assert unicode.audio == "Atmos"
+    assert unicode.seeds == 12
+    rk_check_labels(unicode.badges, ["4K", "HDR", "Atmos", "12 seeds"])
+
+    let url_only = inspect_stream(Item {
+        url: "https://cdn.example/Movie.2024.1080p.WEB-DL.x265?token=abc",
+    })
+    assert url_only.resolution == "1080p"
+    assert url_only.source == "WEB-DL"
+    assert url_only.codec == "x265"
+    rk_check_labels(url_only.badges, ["1080p", "WEB-DL", "x265"])
+
+    let source_only = inspect_stream(Item { source: "BluRay" })
+    assert source_only.source == "BluRay"
+    assert source_only.resolution == ""
+    rk_check_labels(source_only.badges, ["BluRay"])
+
+    let sparse: Vec<Item> = [
+        Item { key: "empty" },
+        Item { key: "camera", title: "Camera", filename: "Camera.2024.1080p.BluRay.x264" },
+    ]
+    let ranked = rank_streams(mut sparse, RankPrefs { safety: .Strict })
+    rk_check_keys(ranked, ["camera", "empty"])
+}
+
+test "ranking format_size covers bytes through exabytes" {
+    assert format_size(0) == "0 B"
+    assert format_size(1) == "1 B"
+    assert format_size(1023) == "1023 B"
+    assert format_size(1024) == "1.0 KB"
+    assert format_size(1536) == "1.5 KB"
+    assert format_size(1_048_576) == "1.0 MB"
+    assert format_size(1_572_864) == "1.5 MB"
+    assert format_size(734_003_200) == "700.0 MB"
+    assert format_size(1_073_741_824) == "1.0 GB"
+    assert format_size(1_610_612_736) == "1.5 GB"
+    assert format_size(4_509_715_660) == "4.2 GB"
+    assert format_size(2_147_483_648) == "2.0 GB"
+    assert format_size(1_099_511_627_776) == "1.0 TB"
+    assert format_size(1_125_899_906_842_624) == "1.0 PB"
+    assert format_size(1_152_921_504_606_846_976) == "1.0 EB"
+    assert format_size(std.u64.MAX) == "16.0 EB"
+}

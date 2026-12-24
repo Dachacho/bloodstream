@@ -1,0 +1,442 @@
+namespace app
+
+const hash_a: str = "0123456789abcdef0123456789abcdef01234567"
+const hash_b: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+const hash_upper: str = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+const hash_short: str = "0123456789abcdef0123456789abcdef0123456"
+
+priv fn make_layout(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/Posters")?
+    std.sys.Fs.make_dir_all("$root/Backdrops")?
+    std.sys.Fs.make_dir_all("$root/Torrents")?
+}
+
+/// Deterministic mtime for LRU tests: `/usr/bin/touch -t YYYYMMDDhhmm.ss` (argv, no shell).
+priv fn touch_at(path: str, stamp: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/touch")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, stamp)
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "cache_usage sums cache-owned bytes and ignores unrelated entries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-usage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+
+        std.sys.write_text("$root/Posters/one.rgba", "aaaaa")?
+        std.sys.write_text("$root/Posters/two.rgba", "bbb")?
+        std.sys.write_text("$root/Posters/note.txt", "ignored-note")?
+        std.sys.Fs.make_dir_all("$root/Posters/dir.rgba")?
+        std.sys.write_text("$root/Posters/dir.rgba/inside.txt", "ignored-dir")?
+        std.sys.write_text("$root/Backdrops/film.rgba", "cccc")?
+        std.sys.write_text("$root/Backdrops/readme.md", "ignored-backdrop")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_a/nested")?
+        std.sys.write_text("$root/Torrents/$hash_a/file.bin", "123456")?
+        std.sys.write_text("$root/Torrents/$hash_a/nested/deep.bin", "12")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_b")?
+        std.sys.write_text("$root/Torrents/$hash_b/data.bin", "xyz")?
+        std.sys.Fs.make_dir_all("$root/Torrents/not-a-hash")?
+        std.sys.write_text("$root/Torrents/not-a-hash/data.bin", "ignored-torrent")?
+        std.sys.write_text("$root/Keep.txt", "keep-me")?
+
+        let usage = cache_usage(root)
+        assert usage.posters_bytes == 8
+        assert usage.poster_files == 2
+        assert usage.backdrops_bytes == 4
+        assert usage.backdrop_files == 1
+        assert usage.torrents_bytes == 11
+        assert usage.torrent_dirs == 2
+        assert usage.total_bytes == 23
+    }
+}
+
+test "cache_usage rejects invalid roots and handles missing directories and symlink chains" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+        std.sys.write_text("$root/Posters/one.rgba", "poster")?
+
+        let zeros = CacheUsage {}
+        assert cache_usage("$root/") == zeros
+        assert cache_usage("$root/Posters") == zeros
+        assert cache_usage("relative/Library/Caches/Bloodstream") == zeros
+        assert cache_usage("/Library/Caches/Bloodstream") == zeros
+        assert cache_usage("$root/Library/Caches/Other") == zeros
+        assert cache_usage("$base/Library/Caches/../Caches/Bloodstream") == zeros
+        assert cache_usage("$base/Library//Caches/Bloodstream") == zeros
+        assert cache_usage("$base/missing/Library/Caches/Bloodstream") == zeros
+        assert cache_usage(root) != zeros
+
+        let empty_root = "$base/empty/Library/Caches/Bloodstream"
+        std.sys.Fs.make_dir_all(empty_root)?
+        assert cache_usage(empty_root) == zeros
+
+        let alt_caches = "$base/alt/Library/Caches"
+        std.sys.Fs.make_dir_all(alt_caches)?
+        std.sys.Fs.symlink(root, "$alt_caches/Bloodstream")?
+        assert cache_usage("$alt_caches/Bloodstream") == zeros
+
+        let alt_library = "$base/alt2"
+        std.sys.Fs.make_dir_all(alt_library)?
+        std.sys.Fs.symlink("$root/Library", "$alt_library/Library")?
+        assert cache_usage("$alt_library/Library/Caches/Bloodstream") == zeros
+        assert std.sys.Fs.exists("$root/Posters/one.rgba")?
+    }
+}
+
+test "enforce_budget evicts oldest art across posters and backdrops" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-art-lru")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+        std.sys.write_text("$root/Posters/old.rgba", "aaaa")?
+        std.sys.write_text("$root/Backdrops/mid.rgba", "bbbbbb")?
+        std.sys.write_text("$root/Posters/new.rgba", "cccccccc")?
+        std.sys.write_text("$root/Keep.txt", "keep")?
+        touch_at("$root/Posters/old.rgba", "202401010101.01")?
+        touch_at("$root/Backdrops/mid.rgba", "202401010202.02")?
+        touch_at("$root/Posters/new.rgba", "202401010303.03")?
+
+        let report = enforce_budget(root, 12, [])
+        assert report.freed_bytes == 10
+        assert report.evicted_torrents == 0
+        assert report.evicted_art == 2
+        assert report.remaining_bytes == 8
+        assert !std.sys.Fs.exists("$root/Posters/old.rgba")?
+        assert !std.sys.Fs.exists("$root/Backdrops/mid.rgba")?
+        assert std.sys.Fs.exists("$root/Posters/new.rgba")?
+        assert std.sys.Fs.read_text("$root/Keep.txt")? == "keep"
+    }
+}
+
+test "enforce_budget respects exact, boundary, and fully-clearing budgets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-boundary")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+        std.sys.write_text("$root/Posters/a.rgba", "aaaa")?
+        std.sys.write_text("$root/Posters/b.rgba", "bbb")?
+        touch_at("$root/Posters/a.rgba", "202401010101.01")?
+        touch_at("$root/Posters/b.rgba", "202401010202.02")?
+
+        let exact = enforce_budget(root, 7, [])
+        assert exact.freed_bytes == 0
+        assert exact.evicted_art == 0
+        assert exact.remaining_bytes == 7
+        assert std.sys.Fs.exists("$root/Posters/a.rgba")?
+
+        let keep_b = enforce_budget(root, 6, [])
+        assert keep_b.freed_bytes == 4
+        assert keep_b.evicted_art == 1
+        assert keep_b.remaining_bytes == 3
+        assert !std.sys.Fs.exists("$root/Posters/a.rgba")?
+        assert std.sys.Fs.exists("$root/Posters/b.rgba")?
+
+        let at_budget = enforce_budget(root, 3, [])
+        assert at_budget.freed_bytes == 0
+        assert at_budget.remaining_bytes == 3
+        assert std.sys.Fs.exists("$root/Posters/b.rgba")?
+
+        let zero_remaining = enforce_budget(root, 2, [])
+        assert zero_remaining.freed_bytes == 3
+        assert zero_remaining.evicted_art == 1
+        assert zero_remaining.remaining_bytes == 0
+        assert !std.sys.Fs.exists("$root/Posters/b.rgba")?
+        assert cache_usage(root).total_bytes == 0
+    }
+}
+
+test "enforce_budget evicts whole torrent directories oldest first" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-torrent-lru")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+        let hash_c = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_a/nested")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_c")?
+        std.sys.write_text("$root/Torrents/$hash_a/one.bin", "12345")?
+        std.sys.write_text("$root/Torrents/$hash_a/nested/two.bin", "12")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_b")?
+        std.sys.write_text("$root/Torrents/$hash_b/data.bin", "123456")?
+        std.sys.write_text("$root/Torrents/$hash_c/data.bin", "1234")?
+        std.sys.write_text("$root/Keep.txt", "keep")?
+        touch_at("$root/Torrents/$hash_a", "202401010101.01")?
+        touch_at("$root/Torrents/$hash_b", "202401010202.02")?
+        touch_at("$root/Torrents/$hash_c", "202401010303.03")?
+
+        let first = enforce_budget(root, 10, [])
+        assert first.freed_bytes == 7
+        assert first.evicted_torrents == 1
+        assert first.evicted_art == 0
+        assert first.remaining_bytes == 10
+        assert !std.sys.Fs.exists("$root/Torrents/$hash_a")?
+        assert std.sys.Fs.exists("$root/Torrents/$hash_b/data.bin")?
+        assert std.sys.Fs.exists("$root/Torrents/$hash_c/data.bin")?
+
+        let second = enforce_budget(root, 6, [])
+        assert second.freed_bytes == 6
+        assert second.evicted_torrents == 1
+        assert second.remaining_bytes == 4
+        assert !std.sys.Fs.exists("$root/Torrents/$hash_b")?
+        assert std.sys.Fs.read_text("$root/Torrents/$hash_c/data.bin")? == "1234"
+        assert std.sys.Fs.read_text("$root/Keep.txt")? == "keep"
+    }
+}
+
+test "enforce_budget never evicts protected hashes but keeps evicting others" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-protected")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+        std.sys.write_text("$root/Posters/old.rgba", "aaaa")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_a")?
+        std.sys.write_text("$root/Torrents/$hash_a/active.bin", "0123456789")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_b")?
+        std.sys.write_text("$root/Torrents/$hash_b/active2.bin", "123456")?
+        touch_at("$root/Posters/old.rgba", "202401010101.01")?
+        touch_at("$root/Torrents/$hash_a", "202401010202.02")?
+        touch_at("$root/Torrents/$hash_b", "202401010303.03")?
+
+        let report = enforce_budget(root, 5, [hash_a.clone(), hash_b.clone()])
+        assert report.freed_bytes == 4
+        assert report.evicted_art == 1
+        assert report.evicted_torrents == 0
+        assert report.remaining_bytes == 16
+        assert !std.sys.Fs.exists("$root/Posters/old.rgba")?
+        assert std.sys.Fs.read_text("$root/Torrents/$hash_a/active.bin")? == "0123456789"
+        assert std.sys.Fs.read_text("$root/Torrents/$hash_b/active2.bin")? == "123456"
+
+        // Recreate the poster and protect only the 40-hex hash: the 64-hex hash may still go.
+        std.sys.write_text("$root/Posters/old.rgba", "aaaa")?
+        touch_at("$root/Posters/old.rgba", "202401010101.01")?
+        let partial = enforce_budget(root, 5, [hash_a.clone()])
+        assert partial.freed_bytes == 10
+        assert partial.evicted_art == 1
+        assert partial.evicted_torrents == 1
+        assert partial.remaining_bytes == 10
+        assert std.sys.Fs.read_text("$root/Torrents/$hash_a/active.bin")? == "0123456789"
+        assert !std.sys.Fs.exists("$root/Torrents/$hash_b")?
+    }
+}
+
+test "enforce_budget preserves unrelated and invalid cache entries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-unrelated")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+        std.sys.write_text("$root/Posters/old.rgba", "aaaaa")?
+        std.sys.write_text("$root/Posters/note.txt", "keep-poster-note")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_a")?
+        std.sys.write_text("$root/Torrents/$hash_a/data.bin", "1234567")?
+        std.sys.Fs.make_dir_all("$root/Torrents/not-a-hash")?
+        std.sys.write_text("$root/Torrents/not-a-hash/data.bin", "1234567890")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_upper")?
+        std.sys.write_text("$root/Torrents/$hash_upper/data.bin", "1234567890")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_short")?
+        std.sys.write_text("$root/Torrents/$hash_short/data.bin", "1234567890")?
+        std.sys.write_text("$root/Keep.txt", "keep-root-file")?
+        std.sys.Fs.make_dir_all("$root/OtherDir")?
+        std.sys.write_text("$root/OtherDir/keep.bin", "keep-other-dir")?
+        touch_at("$root/Posters/old.rgba", "202401010101.01")?
+        touch_at("$root/Torrents/$hash_a", "202401010202.02")?
+        touch_at("$root/Torrents/not-a-hash", "202401010101.01")?
+        touch_at("$root/Torrents/$hash_upper", "202401010101.01")?
+        touch_at("$root/Torrents/$hash_short", "202401010101.01")?
+
+        assert cache_usage(root).total_bytes == 12
+        let report = enforce_budget(root, 0, [])
+        assert report.freed_bytes == 0
+        assert report.remaining_bytes == 12
+        assert std.sys.Fs.exists("$root/Posters/old.rgba")?
+
+        let evicted = enforce_budget(root, 1, [])
+        assert evicted.freed_bytes == 12
+        assert evicted.evicted_art == 1
+        assert evicted.evicted_torrents == 1
+        assert evicted.remaining_bytes == 0
+        assert !std.sys.Fs.exists("$root/Posters/old.rgba")?
+        assert !std.sys.Fs.exists("$root/Torrents/$hash_a")?
+
+        assert std.sys.Fs.read_text("$root/Posters/note.txt")? == "keep-poster-note"
+        assert std.sys.Fs.read_text("$root/Torrents/not-a-hash/data.bin")? == "1234567890"
+        assert std.sys.Fs.read_text("$root/Torrents/$hash_upper/data.bin")? == "1234567890"
+        assert std.sys.Fs.read_text("$root/Torrents/$hash_short/data.bin")? == "1234567890"
+        assert std.sys.Fs.read_text("$root/Keep.txt")? == "keep-root-file"
+        assert std.sys.Fs.read_text("$root/OtherDir/keep.bin")? == "keep-other-dir"
+
+        // Nothing cache-owned remains: an over-budget call is a safe no-op.
+        let idle = enforce_budget(root, 1, [])
+        assert idle.freed_bytes == 0
+        assert idle.evicted_art == 0
+        assert idle.evicted_torrents == 0
+        assert idle.remaining_bytes == 0
+        assert std.sys.Fs.exists("$root/Keep.txt")?
+    }
+}
+
+test "enforce_budget and cache_usage never follow symlinks or touch their targets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-symlink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+        let outside = "$base/Outside"
+        std.sys.Fs.make_dir_all("$outside/tree")?
+        std.sys.write_text("$outside/sentinel.txt", "safe")?
+        std.sys.write_text("$outside/big.rgba", "outside-poster")?
+
+        std.sys.Fs.symlink("$outside/big.rgba", "$root/Posters/link.rgba")?
+        std.sys.Fs.symlink("$outside", "$root/Backdrops/linkdir.rgba")?
+        std.sys.Fs.symlink("$outside", "$root/Torrents/$hash_a")?
+        std.sys.Fs.symlink("$outside", "$root/OutsideLink")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_b")?
+        std.sys.write_text("$root/Torrents/$hash_b/data.bin", "1234")?
+        std.sys.Fs.symlink("$outside/sentinel.txt", "$root/Torrents/$hash_b/link-file")?
+        std.sys.Fs.symlink("$outside/tree", "$root/Torrents/$hash_b/link-dir")?
+        touch_at("$root/Torrents/$hash_b", "202401010101.01")?
+
+        let usage = cache_usage(root)
+        assert usage.posters_bytes == 0
+        assert usage.poster_files == 0
+        assert usage.backdrops_bytes == 0
+        assert usage.backdrop_files == 0
+        assert usage.torrents_bytes == 4
+        assert usage.torrent_dirs == 1
+        assert usage.total_bytes == 4
+
+        let report = enforce_budget(root, 1, [])
+        assert report.freed_bytes == 4
+        assert report.evicted_torrents == 1
+        assert report.evicted_art == 0
+        assert report.remaining_bytes == 0
+        assert !std.sys.Fs.exists("$root/Torrents/$hash_b")?
+        // Symlinked cache entries are skipped for deletion and targets are untouched.
+        assert std.sys.Fs.lstat("$root/Posters/link.rgba")?.kind == .Symlink
+        assert std.sys.Fs.lstat("$root/Torrents/$hash_a")?.kind == .Symlink
+        assert std.sys.Fs.lstat("$root/OutsideLink")?.kind == .Symlink
+        assert std.sys.Fs.read_text("$outside/sentinel.txt")? == "safe"
+        assert std.sys.Fs.read_text("$outside/big.rgba")? == "outside-poster"
+
+        // A symlinked art directory is skipped entirely.
+        let alt_root = "$base/alt/Library/Caches/Bloodstream"
+        std.sys.Fs.make_dir_all("$base/alt/Library/Caches")?
+        std.sys.Fs.make_dir_all(alt_root)?
+        std.sys.write_text("$outside/real.rgba", "outside-art")?
+        std.sys.Fs.symlink("$outside", "$alt_root/Posters")?
+        std.sys.Fs.symlink("$outside", "$alt_root/Torrents")?
+        assert cache_usage(alt_root) == CacheUsage {}
+        let alt_report = enforce_budget(alt_root, 1, [])
+        assert alt_report.freed_bytes == 0
+        assert alt_report.remaining_bytes == 0
+        assert std.sys.Fs.read_text("$outside/real.rgba")? == "outside-art"
+        assert std.sys.Fs.read_text("$outside/sentinel.txt")? == "safe"
+    }
+}
+
+test "enforce_budget handles invalid roots, missing directories, and partial layouts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+        std.sys.write_text("$root/Posters/old.rgba", "poster")?
+        std.sys.write_text("$root/Keep.txt", "keep")?
+
+        let zeros = EvictionReport {}
+        assert enforce_budget("$root/", 1, []) == zeros
+        assert enforce_budget("$root/Posters", 1, []) == zeros
+        assert enforce_budget("relative/Library/Caches/Bloodstream", 1, []) == zeros
+        assert enforce_budget("/Library/Caches/Bloodstream", 1, []) == zeros
+        assert enforce_budget("$base/missing/Library/Caches/Bloodstream", 1, []) == zeros
+        assert enforce_budget("$base/Library/Caches/../Caches/Bloodstream", 1, []) == zeros
+        assert enforce_budget("$base/Library//Caches/Bloodstream", 1, []) == zeros
+        assert std.sys.Fs.exists("$root/Posters/old.rgba")?
+        assert std.sys.Fs.read_text("$root/Keep.txt")? == "keep"
+
+        let empty_root = "$base/empty/Library/Caches/Bloodstream"
+        std.sys.Fs.make_dir_all(empty_root)?
+        assert cache_usage(empty_root) == CacheUsage {}
+        let empty_report = enforce_budget(empty_root, 1, [])
+        assert empty_report.freed_bytes == 0
+        assert empty_report.remaining_bytes == 0
+
+        // Only Posters exists: usage and eviction work without Torrents/Backdrops.
+        let partial_root = "$base/partial/Library/Caches/Bloodstream"
+        std.sys.Fs.make_dir_all("$partial_root/Posters")?
+        std.sys.write_text("$partial_root/Posters/only.rgba", "12345")?
+        let partial_usage = cache_usage(partial_root)
+        assert partial_usage.total_bytes == 5
+        assert partial_usage.poster_files == 1
+        assert partial_usage.torrent_dirs == 0
+        let partial_report = enforce_budget(partial_root, 3, [])
+        assert partial_report.freed_bytes == 5
+        assert partial_report.evicted_art == 1
+        assert partial_report.remaining_bytes == 0
+    }
+}
+
+test "zero budget means no limit and never evicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("budget-zero")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let root = "$base/Library/Caches/Bloodstream"
+        make_layout(root)?
+        std.sys.write_text("$root/Posters/one.rgba", "poster")?
+        std.sys.Fs.make_dir_all("$root/Torrents/$hash_a")?
+        std.sys.write_text("$root/Torrents/$hash_a/data.bin", "123456")?
+        let usage = cache_usage(root)
+        assert usage.total_bytes == 12
+
+        let report = enforce_budget(root, 0, [])
+        assert report.freed_bytes == 0
+        assert report.evicted_torrents == 0
+        assert report.evicted_art == 0
+        assert report.remaining_bytes == 12
+        assert std.sys.Fs.read_text("$root/Posters/one.rgba")? == "poster"
+        assert std.sys.Fs.read_text("$root/Torrents/$hash_a/data.bin")? == "123456"
+
+        let protected_report = enforce_budget(root, 0, [hash_a.clone()])
+        assert protected_report.freed_bytes == 0
+        assert protected_report.remaining_bytes == 12
+        assert std.sys.Fs.exists("$root/Torrents/$hash_a/data.bin")?
+    }
+}
+
+test "format_bytes formats binary units and edge values" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(1) == "1 B"
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(1023) == "1023 B"
+    assert format_bytes(1024) == "1.0 KiB"
+    assert format_bytes(1536) == "1.5 KiB"
+    assert format_bytes(1024 * 1024) == "1.0 MiB"
+    assert format_bytes(1024 * 1024 + 1024 * 512) == "1.5 MiB"
+    assert format_bytes(1024 * 1024 * 1024) == "1.0 GiB"
+    assert format_bytes(1024 * 1024 * 1024 * 1024) == "1.0 TiB"
+    assert format_bytes(1024 * 1024 * 1024 * 1024 * 1024) == "1.0 PiB"
+    assert format_bytes(1024 * 1024 * 1024 * 1024 * 1024 * 1024) == "1.0 EiB"
+    assert format_bytes(1024 * 1024 * 1024 + 1024 * 1024 * 100) == "1.0 GiB"
+    assert format_bytes(1024 * 1024 * 1024 * 1024 * 1024 * 1024 - 1) == "1023.9 PiB"
+    assert format_bytes(std.u64.MAX) == "15.9 EiB"
+}

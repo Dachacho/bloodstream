@@ -69,47 +69,55 @@ priv fn nav(mut v: ui.View<Msg>, p: Palette, route: str, icon: str, value: str, 
     }
 }
 
+priv fn section_of(s: State) -> str {
+    let route = if s.back.is_empty() { s.page.route.clone() } else { s.back[0].route.clone() }
+    if route == "library" || is_library_room(route) { return "library" }
+    if route == "shelf" || route == "link" { return "home" }
+    route
+}
+
 priv fn rail(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
     let style = v.style(ui.Style { bg: .Some(p.side) })
-    let route = if s.back.is_empty() { s.page.route.clone() } else { s.back[0].route.clone() }
+    let section = section_of(s)
     let compact = v.height() < 650.0
     v.col("rail", ui.Box { w: .Fixed(width), h: .Fill, style, gap: 3.0, pad: ui.Insets.xy(14.0, 16.0) }) { mut v =>
         v.row("brand", ui.Box { h: .Fixed(43.0), align: .Center, gap: 7.0, pad: ui.Insets { left: 5.0 } }) { mut v =>
-            v.on_click(.Navigate("movie"))
+            v.on_click(.Navigate("home"))
             signal_mark(mut v, p, s)
             label(mut v, "brand", "Bloodstream", 18.0, ui.FACE_BOLD, p.ink)
         }
-        v.spacer("lead", .Fill, .Fixed(if compact { 9.0 } else { 29.0 }))
-        label(mut v, "discover", "    BROWSE", 10.5, ui.FACE_BOLD, p.quiet)
+        v.spacer("lead", .Fill, .Fixed(if compact { 9.0 } else { 26.0 }))
+        label(mut v, "discover", "    DISCOVER", 10.5, ui.FACE_BOLD, p.quiet)
         v.spacer("space", .Fill, .Fixed(4.0))
-        nav(mut v, p, "movie", "film", "Movies", route == "movie")
-        nav(mut v, p, "series", "tv", "Series", route == "series")
-        v.spacer("break", .Fill, .Fixed(if compact { 12.0 } else { 25.0 }))
-        label(mut v, "library", "    LIBRARY", 10.5, ui.FACE_BOLD, p.quiet)
+        nav(mut v, p, "home", "house", "Home", section == "home")
+        nav(mut v, p, "movie", "film", "Movies", section == "movie")
+        nav(mut v, p, "series", "tv", "Series", section == "series")
+        v.spacer("break", .Fill, .Fixed(if compact { 12.0 } else { 22.0 }))
+        label(mut v, "library", "    YOUR LIBRARY", 10.5, ui.FACE_BOLD, p.quiet)
         v.spacer("space2", .Fill, .Fixed(4.0))
-        nav(mut v, p, "continue", "play.circle", "Continue", route == "continue")
-        nav(mut v, p, "favorites", "heart", "Favorites", route == "favorites")
-        nav(mut v, p, "history", "clock.arrow.circlepath", "History", route == "history")
-        nav(mut v, p, "calendar", "calendar", "Calendar", route == "calendar")
+        nav(mut v, p, "library", "rectangle.stack", "Library", section == "library")
         v.spacer("fill", .Fill, .Fill)
-        nav(mut v, p, "addons", "puzzlepiece.extension", "Add-ons", route == "addons")
-        nav(mut v, p, "settings", "gearshape", "Settings", route == "settings")
+        nav(mut v, p, "addons", "puzzlepiece.extension", "Add-ons", section == "addons")
+        nav(mut v, p, "settings", "gearshape", "Settings", section == "settings")
     }
     let edge = v.style(ui.Style { bg: .Some(p.line) })
     v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
 }
 
-priv fn heading(route: str) -> str {
-    match route {
+priv fn heading(s: State) -> str {
+    let r = s.page.route
+    if r == "library" || is_library_room(r) { return "Library" }
+    if r == "shelf" {
+        if s.page.shelf_title.is_empty() { return "Collection" }
+        return short(s.page.shelf_title, 38)
+    }
+    match r {
+        "home" => "Home"
         "movie" => "Movies"
         "series" => "Series"
-        "history" => "History"
-        "continue" => "Continue watching"
-        "favorites" => "Favorites"
         "addons" => "Add-ons"
         "settings" => "Settings"
-        "calendar" => "Release calendar"
-        "link" => "Open a link"
+        "link" => "Stream URL"
         "episodes" => "Episodes"
         "subtitles" => "Subtitles"
         _ => "Streams"
@@ -132,7 +140,7 @@ priv fn toolbar(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
     let compact = width < 740.0
     v.row("toolbar", ui.Box { h: .Fixed(76.0), gap: 6.0, align: .Center }) { mut v =>
         if !s.back.is_empty() { tool(mut v, p, "back", "chevron.left", "Back", .Back) }
-        label(mut v, "heading", heading(r), if compact { 22.0 } else { 26.0 }, ui.FACE_BOLD, p.ink)
+        label(mut v, "heading", heading(s), if compact { 22.0 } else { 26.0 }, ui.FACE_BOLD, p.ink)
         v.spacer("air", .Fill, .Hug)
         if catalog(r) || is_library(r) {
             let shell = v.style(ui.Style { radius: 10.0, bg: .Some(p.panel) })
@@ -146,9 +154,58 @@ priv fn toolbar(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
             tool(mut v, p, "refresh", "arrow.clockwise", "", .Refresh)
             let line = v.style(ui.Style { bg: .Some(p.line) })
             v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fixed(20.0), style: line })
+        } else if r == "home" || r == "addons" {
+            tool(mut v, p, "refresh", "arrow.clockwise", "", .Refresh)
         }
-        if r != "link" { tool(mut v, p, "link", "link", if compact { "" } else { "Open link" }, .Navigate("link")) }
-        tool(mut v, p, "file", "folder", if compact { "" } else { "Open file" }, .Open)
+    }
+}
+
+priv fn library_tab(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    icon: str,
+    text: str,
+    active: bool,
+    route: str,
+) {
+    let style = v.style(ui.Style {
+        radius: 9.0,
+        bg: .Some(if active { p.panel } else { ui.Color.clear() }),
+        hover_bg: .Some(if active { p.panel } else { p.hover }),
+        pressed_opacity: .Some(0.68),
+        border_w: 1.0,
+        border: .Some(if active { p.line } else { ui.Color.clear() }),
+        animate: true,
+    })
+    v.row(key, ui.Box {
+        w: .Hug, h: .Fixed(36.0), style, align: .Center, gap: 7.0, pad: ui.Insets.xy(13.0, 0.0),
+    }) { mut v =>
+        v.on_click(.Navigate(route.clone()))
+        symbol(mut v, icon, 13.5, if active { p.accent } else { p.quiet })
+        label(mut v, "name", text, 13.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },
+            if active { p.ink } else { p.quiet })
+    }
+}
+
+priv fn library_tabs(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let r = s.page.route
+    v.row("library-tabs", ui.Box {
+        w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { bottom: 2.0 },
+    }) { mut v =>
+        library_tab(mut v, p, "continue", "play.circle", "Continue", r == "continue", "continue")
+        library_tab(mut v, p, "favorites", "heart", "Favorites", r == "favorites", "favorites")
+        library_tab(mut v, p, "history", "clock.arrow.circlepath", "History", r == "history", "history")
+        library_tab(mut v, p, "calendar", "calendar", "Calendar", r == "calendar", "calendar")
+    }
+}
+
+priv fn library_section_title(route: str) -> str {
+    match route {
+        "continue" => "Continue watching"
+        "favorites" => "Saved titles"
+        "history" => "Recently watched"
+        _ => ""
     }
 }
 
@@ -163,8 +220,15 @@ priv fn page_controls(mut v: ui.View<Msg>, p: Palette, s: State) {
 
 priv fn content(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
     let r = s.page.route
+    if r == "home" {
+        if s.loading && s.home.shelves.is_empty() { home_loading(mut v, p, s, width) }
+        else { home_room(mut v, p, s, width) }
+        v.spacer("tail", .Fill, .Fixed(12.0))
+        return
+    }
     if !s.stage.slides.is_empty() { spotlight(mut v, s, width) }
-    if catalog(r) || is_library(r) {
+    if is_library_room(r) { library_tabs(mut v, p, s) }
+    if is_grid(r) {
         if s.loading {
             gallery_loading(mut v, p, s, width)
             return
@@ -180,6 +244,21 @@ priv fn content(mut v: ui.View<Msg>, p: Palette, s: State, width: f32) {
                     if s.page.personalized { tool(mut v, p, "popular", "chart.bar", "Popular", .Recommend) }
                     else { tool(mut v, p, "picks", "heart", "For you", .Recommend) }
                 }
+            }
+        } else if is_library(r) {
+            v.row("section", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets { top: 5.0 } }) { mut v =>
+                label(mut v, "title", library_section_title(r), 21.0, ui.FACE_BOLD, p.ink)
+                v.spacer("fill", .Fill, .Hug)
+                let count = if s.page.items.len() == 1u64 { "1 title" } else { "${s.page.items.len()} titles" }
+                label(mut v, "count", count, 12.0, ui.FACE_MEDIUM, p.quiet)
+            }
+        } else if r == "shelf" {
+            v.row("section", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets { top: 5.0 } }) { mut v =>
+                label(mut v, "title", "All titles", 21.0, ui.FACE_BOLD, p.ink)
+                v.spacer("fill", .Fill, .Hug)
+                let note = if s.page.shelf_addon.is_empty() { "${s.page.items.len()} titles".clone() }
+                    else { "${short(s.page.shelf_addon, 30)}  ·  ${s.page.items.len()} titles" }
+                label(mut v, "note", note, 12.0, ui.FACE_MEDIUM, p.quiet)
             }
         }
         gallery(mut v, p, s, width)
@@ -199,8 +278,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let pad: f32 = if v.width() < 1000.0 { 20.0 } else { 30.0 }
     let width = std.num.max(300.0, v.width() - side - pad * 2.0 - 1.0)
     v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        v.key(.Char(111), ui.Mods { cmd: true }, .Open)
-        v.key(.Char(108), ui.Mods { cmd: true }, .Navigate("link"))
+        v.key(.Char(49), ui.Mods { cmd: true }, .Navigate("home"))
+        v.key(.Char(50), ui.Mods { cmd: true }, .Navigate("movie"))
+        v.key(.Char(51), ui.Mods { cmd: true }, .Navigate("series"))
+        v.key(.Char(52), ui.Mods { cmd: true }, .Navigate("library"))
+        v.key(.Char(53), ui.Mods { cmd: true }, .Navigate("addons"))
+        v.key(.Char(54), ui.Mods { cmd: true }, .Navigate("settings"))
         v.key(.Escape, ui.Mods {}, .Back)
         v.key(.Enter, ui.Mods {}, .Submit)
         rail(mut v, p, s, side)

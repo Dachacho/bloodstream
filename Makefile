@@ -1,4 +1,7 @@
 BLOOD ?= $(HOME)/.blood/bin/blood
+# Package manifests pin the 0.0.19 toolchain. Newer default compilers can run it
+# explicitly through BLOOD_TOOLCHAIN; override this when migrating the pins.
+export BLOOD_TOOLCHAIN ?= 0.0.19
 APP := Bloodstream.app/Contents
 BIN := $(APP)/MacOS
 BREW := /opt/homebrew

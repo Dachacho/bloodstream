@@ -137,6 +137,7 @@ priv fn pn_stream_row(
     item: Item,
     row: ui.StyleId,
 ) {
+    let insight = inspect_stream(item)
     v.row_ix(i, ui.Box { style: row, align: .Center, gap: 13.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
         v.on_click(.Select(i))
         pn_symbol(mut v, "icon", "play.fill", 13.5, if i == 0 { p.accent } else { p.quiet })
@@ -149,28 +150,28 @@ priv fn pn_stream_row(
             }
         }
         v.row("meta", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-            pn_tag(mut v, p, "quality", pn_resolution(item), true)
+            if !insight.resolution.is_empty() {
+                pn_tag(mut v, p, "quality", insight.resolution.clone(), true)
+            }
+            if !insight.hdr.is_empty() { pn_tag(mut v, p, "hdr", insight.hdr.clone(), true) }
+            if insight.cached { pn_tag(mut v, p, "cached", "Cached", true) }
             pn_tag(mut v, p, "kind", if item.source.starts_with("magnet:") { "Torrent" } else { "Direct" }, false)
+            if insight.size_bytes > 0 {
+                label(mut v, "size", format_size(insight.size_bytes), 11.5, ui.FACE_MEDIUM, p.quiet)
+            }
+            if insight.seeds >= 0 {
+                label(mut v, "seeds", "${insight.seeds} seeds", 11.5, ui.FACE_MEDIUM, p.quiet)
+            }
         }
         pn_symbol(mut v, "go", "chevron.right", 10.5, p.quiet)
     }
-}
-
-priv fn pn_resolution(item: Item) -> str {
-    let text = std.text.ascii_lower_str("${item.title} ${item.description}")
-    if text.contains("2160") || text.contains("4k") || text.contains("uhd") { return "4K" }
-    if text.contains("1440") { return "1440p" }
-    if text.contains("1080") { return "1080p" }
-    if text.contains("720") { return "720p" }
-    if text.contains("480") || text.contains(" sd") { return "SD" }
-    ""
 }
 
 priv fn pn_streams(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
     if s.loading { pn_loading(mut v, p, s, "streams"); return }
     if s.page.items.is_empty() { empty_panel(mut v, p, s, available); return }
     let row = pn_row_style(mut v, p, s)
-    let rank_note = if s.prefs.quality == 0 { "Provider order" } else { "Ranked for ${quality_label(s.prefs.quality)}" }
+    let rank_note = "Ranked by quality · ${safety_label(s.prefs.safety)} safety"
     v.col("panel-streams", ui.Box { gap: 11.0 }) { mut v =>
         v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
             button(mut v, p, "best", "Play first match", true, .Select(0))
@@ -279,41 +280,169 @@ priv fn pn_calendar(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
     }
 }
 
-priv fn pn_addon_row(mut v: ui.View<Msg>, p: Palette, i: u64, item: Item, row: ui.StyleId) {
-    v.row_ix(i, ui.Box { style: row, align: .Center, gap: 13.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
-        pn_symbol(mut v, "icon", "puzzlepiece.extension", 16.0, p.accent)
-        v.col("copy", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-            let title_st = v.style(ui.Style { font: face(15.0, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
-            v.text_box("title", short(item.title, 90), .Fill, .Hug, title_st)
-            if !item.description.is_empty() {
-                let desc_st = v.style(ui.Style { font: face(12.5, ui.FACE_REGULAR), color: .Some(p.quiet) })
-                v.text_box("desc", short(item.description, 190), .Fill, .Hug, desc_st)
+priv fn pn_addon_health_color(p: Palette, tone: u8) -> ui.Color {
+    if tone == 1u8 { return if p.light { rgb(34, 128, 88) } else { rgb(112, 196, 146) } }
+    if tone == 2u8 { return if p.light { rgb(166, 110, 28) } else { rgb(232, 180, 96) } }
+    if tone == 3u8 { return p.accent }
+    p.quiet
+}
+
+priv fn pn_addon_badge(mut v: ui.View<Msg>, p: Palette, key: u64, text: str) {
+    let st = v.style(ui.Style {
+        radius: 6.0, bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line),
+    })
+    v.row_ix(key, ui.Box { w: .Hug, style: st, align: .Center, pad: ui.Insets.xy(7.0, 3.0) }) { mut v =>
+        label(mut v, "text", short(text, 18), 10.0, ui.FACE_BOLD, p.quiet)
+    }
+}
+
+priv fn pn_addon_row(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    i: u64,
+    item: Item,
+    row: ui.StyleId,
+    width: f32,
+) {
+    let tone = addon_health_tone(item)
+    let hcolor = pn_addon_health_color(p, tone)
+    let badges = addon_badges(item)
+    let desc = item.description.trim()
+    let url = item.url.trim()
+    v.col_ix(i, ui.Box {
+        w: .Fixed(width), style: row, gap: 10.0, pad: ui.Insets.xy(14.0, 13.0),
+    }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            let well = v.style(ui.Style {
+                radius: 10.0, bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line),
+            })
+            v.row("icon-well", ui.Box {
+                w: .Fixed(40.0), h: .Fixed(40.0), style: well, align: .Center, justify: .Center,
+            }) { mut v =>
+                pn_symbol(mut v, "icon", "puzzlepiece.extension", 16.0, p.accent)
             }
-            if !item.url.is_empty() {
-                let url_st = v.style(ui.Style { font: face(11.0, ui.FACE_MONO), color: .Some(p.quiet) })
-                v.text_box("url", short(item.url, 96), .Fill, .Hug, url_st)
+            v.col("copy", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                let title_st = v.style(ui.Style {
+                    font: face(15.0, ui.FACE_SEMIBOLD), color: .Some(p.ink), clip_children: true,
+                })
+                let title = if item.title.trim().is_empty() { "Untitled add-on" } else { item.title.trim().clone() }
+                v.text_box("title", short(title, 90), .Fill, .Hug, title_st)
+                if !desc.is_empty() {
+                    let desc_st = v.style(ui.Style {
+                        font: face(12.5, ui.FACE_REGULAR), color: .Some(p.quiet), clip_children: true,
+                    })
+                    v.text_box("desc", short(desc, 170), .Fill, .Hug, desc_st)
+                }
+                if !url.is_empty() {
+                    let url_st = v.style(ui.Style {
+                        font: face(10.5, ui.FACE_MONO), color: .Some(p.quiet), clip_children: true,
+                    })
+                    v.text_box("url", short(url, 110), .Fill, .Hug, url_st)
+                }
+            }
+            v.col("side", ui.Box { w: .Hug, gap: 8.0, align: .End }) { mut v =>
+                let pill = v.style(ui.Style {
+                    radius: 7.0, bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line),
+                })
+                v.row("health", ui.Box {
+                    w: .Hug, style: pill, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 4.0),
+                }) { mut v =>
+                    let dot = v.style(ui.Style { radius: 3.5, bg: .Some(hcolor) })
+                    v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot })
+                    label(mut v, "label", addon_health_label(item), 10.5, ui.FACE_BOLD,
+                        if tone == 0u8 { p.quiet } else { p.ink })
+                }
+                let rm = v.style(ui.Style {
+                    radius: 8.0, bg: .Some(p.panel), hover_bg: .Some(p.hover),
+                    pressed_opacity: .Some(0.7), animate: true,
+                })
+                v.row("remove", ui.Box {
+                    w: .Hug, h: .Fixed(32.0), style: rm, align: .Center, pad: ui.Insets.xy(12.0, 0.0),
+                }) { mut v =>
+                    v.on_click(.Remove(i))
+                    label(mut v, "label", "Remove", 12.5, ui.FACE_SEMIBOLD, p.ink)
+                }
             }
         }
-        button(mut v, p, "remove", "Remove", false, .Remove(i))
+        if !badges.is_empty() {
+            v.row("badges", ui.Box {
+                w: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 52.0 },
+            }) { mut v =>
+                for bi in 0..badges.len() {
+                    pn_addon_badge(mut v, p, bi, badges[bi])
+                }
+            }
+        }
+        if !item.health_detail.trim().is_empty() {
+            let detail_st = v.style(ui.Style {
+                font: face(11.5, ui.FACE_REGULAR), color: .Some(p.quiet), clip_children: true,
+            })
+            v.text_box("health-detail", short(item.health_detail.trim(), 160), .Fill, .Hug, detail_st)
+        }
+    }
+}
+
+priv fn pn_addon_capability(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    i: u64,
+    icon: str,
+    title: str,
+    body: str,
+    w: f32,
+) {
+    let card = v.style(ui.Style {
+        radius: 12.0, bg: .Some(p.side), border_w: 1.0, border: .Some(p.line),
+    })
+    v.col_ix(i, ui.Box {
+        w: .Fixed(w), style: card, gap: 6.0, pad: ui.Insets.xy(14.0, 13.0),
+    }) { mut v =>
+        pn_symbol(mut v, "icon", icon, 16.0, p.accent)
+        label(mut v, "title", title, 13.5, ui.FACE_SEMIBOLD, p.ink)
+        let body_st = v.style(ui.Style {
+            font: face(12.0, ui.FACE_REGULAR), color: .Some(p.quiet), clip_children: true,
+        })
+        v.text_box("body", body, .Fixed(std.num.max(80.0, w - 28.0)), .Hug, body_st)
+    }
+}
+
+priv fn pn_addon_capabilities(mut v: ui.View<Msg>, p: Palette, width: f32) {
+    let gap: f32 = 10.0
+    let cw: f32 = std.num.max(150.0, (width - gap * 2.0) / 3.0)
+    v.row("addon-capabilities", ui.Box { w: .Fill, gap, align: .Start }) { mut v =>
+        pn_addon_capability(mut v, p, 0u64, "film", "Catalogs", "Shelves and posters for Home and Movies.", cw)
+        pn_addon_capability(mut v, p, 1u64, "play.circle", "Sources", "Playable streams for movies and episodes.", cw)
+        pn_addon_capability(mut v, p, 2u64, "captions.bubble", "Subtitles", "Subtitle tracks attached to playback.", cw)
     }
 }
 
 priv fn pn_addons(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
     let width: f32 = std.num.min(available, 840.0)
     let row = pn_row_style(mut v, p, s)
-    v.col("panel-addons", ui.Box { w: .Fixed(width), gap: 14.0 }) { mut v =>
-        pn_query(mut v, p, s, "puzzlepiece.extension", "Paste an add-on manifest URL", "Install")
-        label(mut v, "manifest-note", "Stremio-compatible manifests · HTTPS or loopback HTTP. Only install add-ons you trust.", 12.5, ui.FACE_REGULAR, p.quiet)
+    v.col("panel-addons", ui.Box { w: .Fixed(width), gap: 16.0 }) { mut v =>
+        v.col("install", ui.Box { gap: 7.0 }) { mut v =>
+            v.row("install-head", ui.Box { align: .Center, pad: ui.Insets { left: 2.0 } }) { mut v =>
+                label(mut v, "eyebrow", "INSTALL FROM MANIFEST URL", 10.5, ui.FACE_BOLD, p.accent)
+            }
+            pn_query(mut v, p, s, "puzzlepiece.extension", "Paste an add-on manifest URL", "Install")
+            label(mut v, "manifest-note", "Stremio-compatible manifests · HTTPS or loopback HTTP. Only install add-ons you trust.", 12.5, ui.FACE_REGULAR, p.quiet)
+        }
         if s.loading { pn_loading(mut v, p, s, "addons") }
-        else if s.page.items.is_empty() { empty_panel(mut v, p, s, width) }
-        else {
+        else if s.page.items.is_empty() {
+            empty_panel(mut v, p, s, width)
+            pn_addon_capabilities(mut v, p, width)
+        } else {
             v.col("installed", ui.Box { gap: 10.0 }) { mut v =>
                 pn_list_head(mut v, p, "head", "INSTALLED", pn_count(s.page.items.len(), "add-on", "add-ons"))
-                pn_rule(mut v, p, "rule")
                 for i in 0..s.cards.len() {
-                    if i > 0 { pn_rule(mut v, p, "sep${i}") }
-                    pn_addon_row(mut v, p, i, s.page.items[s.page.offset + i], row)
+                    pn_addon_row(mut v, p, i, s.page.items[s.page.offset + i], row, width)
                 }
+            }
+            v.row("addons-note", ui.Box {
+                w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { top: 2.0, left: 2.0 },
+            }) { mut v =>
+                pn_symbol(mut v, "icon", "checkmark.shield", 13.0, p.quiet)
+                label(mut v, "text", "Add-ons are third-party services. Status reflects manifest health when reported.", 11.5, ui.FACE_REGULAR, p.quiet)
             }
         }
     }
@@ -325,16 +454,16 @@ priv fn pn_link(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
         radius: 10.0, bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line),
     })
     v.col("panel-link", ui.Box { w: .Fixed(width), gap: 15.0 }) { mut v =>
-        pn_query(mut v, p, s, "link", "Paste a magnet link or direct video URL", "Play")
-        label(mut v, "formats", "Magnet links and direct HTTP(S) video play immediately in the native player.", 12.5, ui.FACE_REGULAR, p.quiet)
+        pn_query(mut v, p, s, "link", "Paste a direct stream or magnet URL", "Play")
+        label(mut v, "formats", "Direct HTTP(S) streams and magnet links play in the native player.", 12.5, ui.FACE_REGULAR, p.quiet)
         v.row("subs", ui.Box { align: .Center, gap: 11.0, pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
             subtitle_buttons(mut v, p, s)
-            label(mut v, "subs-hint", "Applies to the link or file you open here.", 12.5, ui.FACE_MEDIUM, p.quiet)
+            label(mut v, "subs-hint", "Applies to the stream you open here.", 12.5, ui.FACE_MEDIUM, p.quiet)
         }
         v.row("notice", ui.Box { style: notice, align: .Center, gap: 11.0, pad: ui.Insets.xy(13.0, 11.0) }) { mut v =>
             pn_symbol(mut v, "icon", "exclamationmark.triangle", 14.0, p.accent)
             let body = v.style(ui.Style { font: face(12.5, ui.FACE_REGULAR), color: .Some(p.quiet) })
-            v.text_box("body", "Torrent peers can see your IP address. Use Open file for a saved .torrent.", .Fill, .Hug, body)
+            v.text_box("body", "Torrent peers can see your IP address. Use add-ons to browse catalog titles.", .Fill, .Hug, body)
         }
     }
 }
@@ -409,26 +538,35 @@ priv fn pn_settings(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                     detail: "Rank sources matching this resolution first.",
                     value: quality_label(s.prefs.quality) }, s.prefs.quality != 0, .Quality)
                 pn_rule(mut v, p, "rule1")
-                pn_setting(mut v, p, s, SettingCopy { key: "autoplay", icon: "play.circle", title: "Play next episode",
-                    detail: "Start the first matching source when an episode finishes.",
+                pn_setting(mut v, p, s, SettingCopy { key: "safety", icon: "checkmark.shield", title: "Stream safety",
+                    detail: "Filter cam, fake and junk sources before ranking results.",
+                    value: safety_label(s.prefs.safety) }, s.prefs.safety != 0, .Safety)
+                pn_rule(mut v, p, "rule-safety")
+                pn_setting(mut v, p, s, SettingCopy { key: "autoplay", icon: "play.circle", title: "Autoplay",
+                    detail: "Start the next episode automatically when one finishes.",
                     value: if s.prefs.autoplay { "On" } else { "Off" } }, s.prefs.autoplay, .Autoplay)
             }
         }
         v.col("storage", ui.Box { gap: 5.0 }) { mut v =>
             pn_section_label(mut v, p, "eyebrow", "PRIVACY & STORAGE")
             v.col("rows", ui.Box { gap: 0.0 }) { mut v =>
-                pn_setting(mut v, p, s, SettingCopy { key: "privacy", icon: "hand.raised", title: "History and resume",
-                    detail: "Stores source links on this Mac. Pausing keeps caching and network requests.",
+                pn_setting(mut v, p, s, SettingCopy { key: "privacy", icon: "hand.raised", title: "Now-playing privacy",
+                    detail: "Stores resume points, history and source links on this Mac. Pause to stop new history for this session.",
                     value: if s.private_session { "Paused" } else { "On" } }, s.private_session, .Privacy)
                 pn_rule(mut v, p, "rule1")
+                pn_setting(mut v, p, s, SettingCopy { key: "cache-limit", icon: "internaldrive", title: "Cache limit",
+                    detail: "Evict oldest artwork and torrent data when the cache exceeds this size.",
+                    value: cache_limit_label(s.prefs.cache_limit_mb) }, s.prefs.cache_limit_mb != 2048, .CacheLimit)
+                pn_rule(mut v, p, "rule-cache")
                 v.row("cache", ui.Box { style: cache_row, align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
                     pn_symbol(mut v, "icon", "trash", 15.0, p.quiet)
                     v.col("copy", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                        label(mut v, "title", "Clear media cache", 14.5, ui.FACE_SEMIBOLD, p.ink)
+                        label(mut v, "title", "Clear cache", 14.5, ui.FACE_SEMIBOLD, p.ink)
+                        let used = format_bytes(s.cache_bytes)
                         let detail = if s.confirm_cache {
-                            "This deletes cached posters and torrent data. Click again to confirm."
+                            "This deletes cached artwork and torrent data. Click again to confirm."
                         } else {
-                            "Remove cached posters and torrent data. Your library stays intact."
+                            "Using $used. Remove cached artwork and torrent data; your library and settings stay intact."
                         }
                         label(mut v, "detail", detail, 12.5, ui.FACE_REGULAR, p.quiet)
                     }
@@ -441,9 +579,9 @@ priv fn pn_settings(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
             v.col("app-keys", ui.Box { gap: 7.0, pad: ui.Insets.xy(14.0, 2.0) }) { mut v =>
                 label(mut v, "label", "IN THE APP", 10.0, ui.FACE_BOLD, p.quiet)
                 v.row("keys", ui.Box { align: .Center, gap: 22.0 }) { mut v =>
-                    pn_shortcut(mut v, p, "open", "⌘O", "Open file")
-                    pn_shortcut(mut v, p, "link", "⌘L", "Open link")
+                    pn_shortcut(mut v, p, "sections", "⌘1–6", "Switch sections")
                     pn_shortcut(mut v, p, "back", "Esc", "Back")
+                    pn_shortcut(mut v, p, "search", "Return", "Search")
                 }
             }
             v.col("player-keys", ui.Box { gap: 7.0, pad: ui.Insets.xy(14.0, 2.0) }) { mut v =>
@@ -480,17 +618,17 @@ priv fn empty_panel(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
     if r == "streams" {
         eyebrow = "NO SOURCES"
         title = "Nothing to play yet"
-        body = "No streams found. Install a compatible source add-on or open a file from your Mac."
+        body = "No streams found. Install a compatible source add-on, or check your add-ons."
         icon = "play.circle"
     } else if r == "subtitles" {
         eyebrow = "NO SUBTITLES"
         title = "No subtitle tracks found"
-        body = "Install a subtitle add-on, or attach a local subtitle file to follow along."
+        body = "Install a subtitle add-on, or attach a subtitle file to follow along."
         icon = "captions.bubble"
     } else if r == "addons" {
         eyebrow = "ADD-ONS"
-        title = "Bring your own sources"
-        body = "Install a Stremio add-on with its manifest URL above. Add-ons can provide catalogs, streams, and subtitles."
+        title = "Make your streaming client yours"
+        body = "Install a Stremio-compatible add-on with its manifest URL above. Add-ons supply catalogs, streams and subtitles."
         icon = "puzzlepiece.extension"
     } else if r == "favorites" {
         eyebrow = "FAVORITES"
@@ -506,20 +644,20 @@ priv fn empty_panel(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
         eyebrow = "HISTORY"
         if has_query {
             title = "No history matches"
-            body = "Try another search, or clear it to review your recently played videos."
+            body = "Try another search, or clear it to review your recently played titles."
         } else {
             title = "Your viewing history is empty"
-            body = "Your recently played videos will appear here, with resume points and favorites intact."
+            body = "Your recently played titles will appear here, with resume points and favorites intact."
         }
         icon = "clock"
     } else if r == "continue" {
         eyebrow = "CONTINUE WATCHING"
         if has_query {
-            title = "No unfinished videos match"
+            title = "No unfinished titles match"
             body = "Try another search, or clear it to see everything you can resume."
         } else {
             title = "Nothing in progress"
-            body = "Unfinished videos will appear here so you can pick up where you left off."
+            body = "Unfinished titles will appear here so you can pick up where you left off."
         }
         icon = "play.circle"
     } else if r == "calendar" {

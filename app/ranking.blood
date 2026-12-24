@@ -1,0 +1,973 @@
+namespace app
+
+// Pure stream inspection and ranking. Parsing works on lower-cased raw text
+// (so hyphenated tags such as WEB-DL keep their shape) plus a space-normalised
+// token form (so dotted scene names such as WEB.DL and Dolby.Vision match).
+// Structured Item fields always win over text hints.
+
+@derive(Copy, Eq)
+pub enum Safety {
+    Strict
+    Balanced
+    Off
+}
+
+@derive(Copy, Eq)
+pub struct RankPrefs {
+    pub resolution: u64 = 0
+    pub safety: Safety = Safety.Balanced
+    pub prefer_cached: bool = true
+}
+
+pub struct StreamInsight {
+    pub resolution: str = ""
+    pub resolution_rank: u64 = 0
+    pub source: str = ""
+    pub codec: str = ""
+    pub hdr: str = ""
+    pub audio: str = ""
+    pub size_bytes: u64 = 0
+    pub seeds: i64 = -1
+    pub peers: i64 = -1
+    pub cached: bool = false
+    pub language: str = ""
+    pub score: i64 = 0
+    pub rejected: bool = false
+    pub reject_reason: str = ""
+    pub badges: Vec<str> = []
+}
+
+priv struct RkParsed {
+    priv resolution: str = ""
+    priv resolution_rank: u64 = 0
+    priv source: str = ""
+    priv source_points: u64 = 0
+    priv codec: str = ""
+    priv codec_points: u64 = 0
+    priv hdr: str = ""
+    priv hdr_badge: str = ""
+    priv hdr_points: u64 = 0
+    priv audio: str = ""
+    priv audio_points: u64 = 0
+    priv size_bytes: u64 = 0
+    priv size_points: u64 = 0
+    priv seeds: i64 = -1
+    priv peers: i64 = -1
+    priv seeds_points: u64 = 0
+    priv cached: bool = false
+    priv language: str = ""
+    priv reject_level: u64 = 0
+    priv reject_reason: str = ""
+    priv badges: Vec<str> = []
+}
+
+priv struct RkRanked {
+    priv item: Item = Item {}
+    priv score: i64 = 0
+    priv order: u64 = 0
+}
+
+@derive(Copy)
+priv struct RkCounts {
+    priv seeds: i64 = -1
+    priv peers: i64 = -1
+}
+
+@derive(Copy)
+priv struct RkNum {
+    priv ok: bool = false
+    priv value: u64 = 0
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+@derive(Copy)
+priv struct RkSizeRes {
+    priv ok: bool = false
+    priv bytes: u64 = 0
+    priv end: u64 = 0
+}
+
+priv struct RkCachedText {
+    priv orig: str = ""
+    priv low: str = ""
+    priv norm: str = ""
+    priv weak_orig: str = ""
+    priv soft_orig: str = ""
+    priv soft_low: str = ""
+    priv soft_norm: str = ""
+    priv source_low: str = ""
+}
+
+// Ranking weights. Each component's weight exceeds the maximum total of every
+// lower component, so the order is a strict hierarchy:
+// resolution bucket > source > HDR > codec > audio > sane size > seeds/peers > cached.
+priv const RK_RES_W: i64 = 10_000_000_000
+priv const RK_SOURCE_W: i64 = 1_000_000_000
+priv const RK_HDR_W: i64 = 100_000_000
+priv const RK_CODEC_W: i64 = 10_000_000
+priv const RK_AUDIO_W: i64 = 1_000_000
+priv const RK_SIZE_W: i64 = 1_000
+priv const RK_SEED_W: i64 = 100
+priv const RK_CACHE_W: i64 = 1
+
+priv const RK_MIB: u64 = 1_048_576
+priv const RK_GIB: u64 = 1_073_741_824
+
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    if bytes < 1_048_576 { return rk_format_unit(bytes, 1024, "KB") }
+    if bytes < 1_073_741_824 { return rk_format_unit(bytes, 1_048_576, "MB") }
+    if bytes < 1_099_511_627_776 { return rk_format_unit(bytes, 1_073_741_824, "GB") }
+    if bytes < 1_125_899_906_842_624 { return rk_format_unit(bytes, 1_099_511_627_776, "TB") }
+    if bytes < 1_152_921_504_606_846_976 { return rk_format_unit(bytes, 1_125_899_906_842_624, "PB") }
+    rk_format_unit(bytes, 1_152_921_504_606_846_976, "EB")
+}
+
+priv fn rk_format_unit(bytes: u64, unit: u64, suffix: str) -> str {
+    let whole: u64 = bytes / unit
+    let rem: u64 = bytes % unit
+    let tenth: u64 = (rem * 10 + unit / 2) / unit
+    if tenth >= 10 {
+        whole += 1
+        tenth = 0
+    }
+    "${whole}.${tenth} $suffix"
+}
+
+pub fn inspect_stream(item: Item) -> StreamInsight {
+    let p = rk_analyze(item)
+    let rejected = p.reject_level >= 2
+    let score = rk_score(p, 0, true)
+    StreamInsight {
+        resolution: p.resolution.clone(),
+        resolution_rank: p.resolution_rank,
+        source: p.source.clone(),
+        codec: p.codec.clone(),
+        hdr: p.hdr.clone(),
+        audio: p.audio.clone(),
+        size_bytes: p.size_bytes,
+        seeds: p.seeds,
+        peers: p.peers,
+        cached: p.cached,
+        language: p.language.clone(),
+        score,
+        rejected,
+        reject_reason: if rejected { p.reject_reason.clone() } else { "" },
+        badges: p.badges.clone(),
+    }
+}
+
+pub fn rank_streams(mut items: Vec<Item>, prefs: RankPrefs) -> Vec<Item> {
+    let entries: Vec<RkRanked> = []
+    for i in 0..items.len() {
+        let p = rk_analyze(items[i])
+        let keep = match prefs.safety {
+            .Strict => p.reject_level == 0,
+            .Balanced => p.reject_level < 2,
+            .Off => true,
+        }
+        if !keep { continue }
+        let score = rk_score(p, prefs.resolution, prefs.prefer_cached)
+        entries.push(RkRanked {
+            item: items[i].clone(),
+            score,
+            order: i,
+        })
+    }
+    entries.sort_by { a, b => rk_compare(a, b) }
+    let out: Vec<Item> = []
+    for entry in move entries { out.push(entry.item) }
+    out
+}
+
+priv fn rk_compare(a: RkRanked, b: RkRanked) -> Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.order < b.order { return .Less }
+    if a.order > b.order { return .Greater }
+    .Equal
+}
+
+// Normalised values: resolution_rank is 0 unknown, 1 SD, 2 720p, 3 1080p,
+// 4 1440p, 5 4K/8K class.
+priv fn rk_score(p: RkParsed, resolution_pref: u64, prefer_cached: bool) -> i64 {
+    let pref = if resolution_pref >= 1 && resolution_pref <= 3 { resolution_pref } else { 0 }
+    let bucket = rk_resolution_bucket(p.resolution_rank, pref)
+    let res_points: i64 = (5 - bucket).to_i64()
+    let score: i64 = res_points * RK_RES_W
+    score += p.source_points.to_i64() * RK_SOURCE_W
+    score += p.hdr_points.to_i64() * RK_HDR_W
+    score += p.codec_points.to_i64() * RK_CODEC_W
+    score += p.audio_points.to_i64() * RK_AUDIO_W
+    score += p.size_points.to_i64() * RK_SIZE_W
+    score += p.seeds_points.to_i64() * RK_SEED_W
+    if p.cached && prefer_cached { score += RK_CACHE_W }
+    score
+}
+
+// Bucket 0 is the preferred resolution (or the best available when pref is 0).
+// Remaining tiers follow in descending quality order; unknown is always last.
+priv fn rk_resolution_bucket(rank: u64, pref: u64) -> u64 {
+    let rr = if rank <= 5 { rank } else { 0 }
+    let target: u64 = match pref {
+        1 => 5,
+        2 => 3,
+        3 => 2,
+        _ => 0,
+    }
+    if target > 0 && rr == target { return 0 }
+    let bucket: u64 = if target > 0 { 1 } else { 0 }
+    let r: u64 = 5
+    while r >= 1 {
+        if r != target {
+            if r == rr { return bucket }
+            bucket += 1
+        }
+        r -= 1
+    }
+    // rr == 0 (unknown)
+    bucket
+}
+
+priv fn rk_analyze(item: Item) -> RkParsed {
+    let orig = "${item.filename} ${item.title} ${item.description} ${item.source} ${item.url} ${item.key}"
+    let weak_orig = "${item.filename} ${item.description} ${item.source} ${item.url} ${item.key}"
+    let soft_orig = "${item.description} ${item.source} ${item.url} ${item.key}"
+    let low = std.text.ascii_lower_str(orig)
+    let norm = rk_normalize(low)
+    let soft_low = std.text.ascii_lower_str(soft_orig)
+    let soft_norm = rk_normalize(soft_low)
+    let source_low = std.text.ascii_lower_str(item.source)
+
+    let (resolution, resolution_rank) = rk_parse_resolution(low, norm)
+
+    let cam = rk_is_cam(low, norm)
+    let telesync = rk_is_telesync(low, norm)
+    let telecine = rk_is_telecine(low, norm)
+    let (source, source_points) = rk_parse_source(low, norm, cam, telesync, telecine)
+
+    let (codec, codec_points) = rk_parse_codec(low, norm)
+    let (hdr, hdr_badge, hdr_points) = rk_parse_hdr(low, norm)
+    let (audio, audio_points) = rk_parse_audio(low, norm)
+
+    let size_bytes = if item.size_bytes > 0 { item.size_bytes } else { rk_scan_size(low) }
+    let size_points = rk_size_points(size_bytes, resolution_rank)
+
+    let seeds: i64 = -1
+    let peers: i64 = -1
+    if item.seeds >= 0 { seeds = item.seeds }
+    if item.peers >= 0 { peers = item.peers }
+    if seeds < 0 || peers < 0 {
+        let counts = rk_scan_counts(low)
+        if seeds < 0 { seeds = counts.seeds }
+        if peers < 0 { peers = counts.peers }
+    }
+    let seeds_points = rk_seeds_points(seeds, peers)
+
+    let language = rk_parse_language(orig, low, norm)
+    let (reject_level, reject_reason) = rk_classify_safety(low, norm, cam, telesync, telecine)
+    let cached = rk_detect_cached(item.cached, RkCachedText {
+        orig,
+        low,
+        norm,
+        weak_orig,
+        soft_orig,
+        soft_low,
+        soft_norm,
+        source_low,
+    })
+
+    let badges: Vec<str> = []
+    rk_badge(mut badges, resolution)
+    rk_badge(mut badges, source)
+    rk_badge(mut badges, hdr_badge)
+    rk_badge(mut badges, codec)
+    rk_badge(mut badges, audio)
+    if size_bytes > 0 { rk_badge(mut badges, format_size(size_bytes)) }
+    if seeds >= 0 {
+        rk_badge(mut badges, "${seeds} seeds")
+    } else if peers >= 0 {
+        rk_badge(mut badges, "${peers} peers")
+    }
+    if cached { rk_badge(mut badges, "Cached") }
+    rk_badge(mut badges, language)
+
+    RkParsed {
+        resolution,
+        resolution_rank,
+        source,
+        source_points,
+        codec,
+        codec_points,
+        hdr,
+        hdr_badge,
+        hdr_points,
+        audio,
+        audio_points,
+        size_bytes,
+        size_points,
+        seeds,
+        peers,
+        seeds_points,
+        cached,
+        language,
+        reject_level,
+        reject_reason,
+        badges,
+    }
+}
+
+priv fn rk_badge(mut badges: Vec<str>, label: str) {
+    if label.is_empty() { return }
+    if badges.contains(label) { return }
+    badges.push(label.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+priv fn rk_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn rk_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn rk_is_alnum(b: u8) -> bool { rk_is_alpha(b) || rk_is_digit(b) }
+
+priv fn rk_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn rk_match_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    let j: u64 = 0
+    while j < needle.len() {
+        if s.byte(at + j) != needle.byte(j) { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn rk_contains_span(hay: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        if rk_match_at(hay, i, needle) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn rk_find_span_from(s: str, needle: str, from: u64) -> i64 {
+    if needle.len() == 0 || needle.len() > s.len() { return -1 }
+    let i = from
+    while i + needle.len() <= s.len() {
+        if rk_match_at(s, i, needle) { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+// Token match with ASCII-alphanumeric boundaries. A needle that ends in a
+// non-alphanumeric character (DD+, HDR10+) only needs a left boundary, so
+// DD+5.1 matches while ordinary trailing letters/digits are still enforced.
+priv fn rk_has_token(hay: str, needle: str) -> bool {
+    let m = needle.len()
+    if m == 0 || m > hay.len() { return false }
+    let last = needle.byte(m - 1)
+    let ends_alnum = rk_is_alnum(last)
+    let i: u64 = 0
+    while i + m <= hay.len() {
+        if rk_match_at(hay, i, needle) {
+            let before_ok = i == 0 || !rk_is_alnum(hay.byte(i - 1))
+            if before_ok {
+                let after = i + m
+                if !ends_alnum || after >= hay.len() || !rk_is_alnum(hay.byte(after)) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn rk_hit(low: str, norm: str, pattern: str) -> bool {
+    rk_has_token(low, pattern) || rk_has_token(norm, pattern)
+}
+
+priv fn rk_hit_any(low: str, norm: str, patterns: [str]) -> bool {
+    for p in patterns {
+        if rk_hit(low, norm, p) { return true }
+    }
+    false
+}
+
+priv fn rk_word_at(s: str, at: u64, word: str) -> bool {
+    if !rk_match_at(s, at, word) { return false }
+    let end = at + word.len()
+    end >= s.len() || !rk_is_alnum(s.byte(end))
+}
+
+priv fn rk_skip_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && rk_is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+// Lower-case ASCII alphanumeric runs joined by single spaces.
+priv fn rk_normalize(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    let in_tok = false
+    while i < s.len() {
+        if rk_is_alnum(s.byte(i)) {
+            if !in_tok {
+                start = i
+                in_tok = true
+            }
+        } else if in_tok {
+            if out.len() > 0 { out.push(" ") }
+            out.push(s[start..i])
+            in_tok = false
+        }
+        i += 1
+    }
+    if in_tok {
+        if out.len() > 0 { out.push(" ") }
+        out.push(s[start..i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Feature parsing
+// ---------------------------------------------------------------------------
+
+priv fn rk_parse_resolution(low: str, norm: str) -> (str, u64) {
+    // Explicit p/i tokens outrank bare 4K/UHD markers so a "4K remaster" tag
+    // cannot turn an explicit 1080p stream into a 4K stream.
+    if rk_hit(low, norm, "4320p") || rk_hit(low, norm, "4320i") { return ("8K", 5) }
+    if rk_hit(low, norm, "2160p") || rk_hit(low, norm, "2160i") { return ("4K", 5) }
+    if rk_hit(low, norm, "1440p") || rk_hit(low, norm, "1440i") { return ("1440p", 4) }
+    if rk_hit(low, norm, "1080p") || rk_hit(low, norm, "1080i") { return ("1080p", 3) }
+    if rk_hit(low, norm, "720p") || rk_hit(low, norm, "720i") { return ("720p", 2) }
+    if rk_hit(low, norm, "576p") || rk_hit(low, norm, "576i") { return ("576p", 1) }
+    if rk_hit(low, norm, "480p") || rk_hit(low, norm, "480i") { return ("480p", 1) }
+    if rk_hit(low, norm, "360p") || rk_hit(low, norm, "360i") { return ("360p", 1) }
+    // WIDTHxHEIGHT forms keep the explicit dimension even though neither number
+    // is a standalone token.
+    if rk_hit(low, norm, "7680x4320") { return ("8K", 5) }
+    if rk_hit(low, norm, "3840x2160") || rk_hit(low, norm, "4096x2160") { return ("4K", 5) }
+    if rk_hit(low, norm, "2560x1440") { return ("1440p", 4) }
+    if rk_hit(low, norm, "1920x1080") { return ("1080p", 3) }
+    if rk_hit(low, norm, "1280x720") { return ("720p", 2) }
+    if rk_hit(low, norm, "1024x576") || rk_hit(low, norm, "720x576") { return ("576p", 1) }
+    if rk_hit(low, norm, "854x480") || rk_hit(low, norm, "720x480") { return ("480p", 1) }
+    if rk_hit(low, norm, "640x360") { return ("360p", 1) }
+    if rk_hit(low, norm, "8k") { return ("8K", 5) }
+    if rk_hit(low, norm, "4k") || rk_hit(low, norm, "uhd") { return ("4K", 5) }
+    if rk_hit(low, norm, "4320") { return ("8K", 5) }
+    if rk_hit(low, norm, "2160") { return ("4K", 5) }
+    if rk_hit(low, norm, "1440") { return ("1440p", 4) }
+    if rk_hit(low, norm, "1080") { return ("1080p", 3) }
+    if rk_hit(low, norm, "720") { return ("720p", 2) }
+    if rk_hit(low, norm, "576") { return ("576p", 1) }
+    if rk_hit(low, norm, "480") { return ("480p", 1) }
+    if rk_hit(low, norm, "360") { return ("360p", 1) }
+    if rk_hit(low, norm, "sd") { return ("SD", 1) }
+    ("", 0)
+}
+
+priv fn rk_is_cam(low: str, norm: str) -> bool {
+    rk_hit_any(low, norm, ["cam", "camrip", "cam-rip", "hdcam", "hdcamrip", "hqcam", "hq cam"])
+}
+
+priv fn rk_is_telesync(low: str, norm: str) -> bool {
+    rk_hit_any(low, norm, ["ts", "hdts", "telesync", "hd-ts", "hd ts"])
+}
+
+priv fn rk_is_telecine(low: str, norm: str) -> bool {
+    rk_hit_any(low, norm, ["telecine", "telecined"])
+}
+
+priv fn rk_parse_source(
+    low: str,
+    norm: str,
+    cam: bool,
+    telesync: bool,
+    telecine: bool,
+) -> (str, u64) {
+    if rk_hit_any(low, norm, ["remux", "bdremux"]) { return ("Remux", 6) }
+    if rk_hit_any(low, norm, ["bluray", "blu-ray", "blu ray", "bdrip", "brrip"]) { return ("BluRay", 5) }
+    if rk_hit_any(low, norm, ["web-dl", "webdl", "web dl"]) { return ("WEB-DL", 4) }
+    if rk_hit_any(low, norm, ["webrip", "web-rip", "web rip"]) { return ("WEBRip", 3) }
+    if rk_hit_any(low, norm, ["hdtv", "hdtvrip", "hd-tv", "hd tv"]) { return ("HDTV", 2) }
+    if rk_hit_any(low, norm, ["dvdrip", "dvd-rip", "dvd rip", "dvd"]) { return ("DVDRip", 1) }
+    if cam { return ("CAM", 0) }
+    if telesync { return ("Telesync", 0) }
+    if telecine { return ("Telecine", 0) }
+    ("", 0)
+}
+
+priv fn rk_parse_codec(low: str, norm: str) -> (str, u64) {
+    if rk_hit(low, norm, "av1") { return ("AV1", 4) }
+    if rk_hit_any(low, norm, ["x265", "hevc", "h265", "h 265"]) { return ("x265", 3) }
+    if rk_hit_any(low, norm, ["x264", "h264", "h 264", "avc"]) { return ("x264", 2) }
+    ("", 0)
+}
+
+priv fn rk_parse_hdr(low: str, norm: str) -> (str, str, u64) {
+    if rk_hit_any(low, norm, ["dolby vision", "dolbyvision", "dovi", "dv"]) {
+        return ("Dolby Vision", "DV", 3)
+    }
+    if rk_hit_any(low, norm, ["hdr10+", "hdr10plus", "hdr10 plus"]) {
+        return ("HDR10+", "HDR10+", 2)
+    }
+    if rk_hit(low, norm, "hdr10") { return ("HDR10", "HDR", 1) }
+    if rk_hit(low, norm, "hdr") { return ("HDR", "HDR", 1) }
+    ("", "", 0)
+}
+
+priv fn rk_parse_audio(low: str, norm: str) -> (str, u64) {
+    if rk_hit(low, norm, "atmos") { return ("Atmos", 6) }
+    if rk_hit_any(low, norm, ["truehd", "true hd", "truehd7", "truehd5"]) { return ("TrueHD", 5) }
+    if rk_hit_any(low, norm, ["dts-hd", "dts hd", "dtshd"]) { return ("DTS-HD", 4) }
+    if rk_hit(low, norm, "dts") { return ("DTS", 3) }
+    if rk_hit_any(low, norm, ["ddp", "ddp5", "ddp7", "ddp2", "dd+", "eac3", "e-ac3"]) {
+        return ("DD+", 3)
+    }
+    if rk_hit_any(low, norm, ["ac3", "ac-3", "dd5", "dd2"]) { return ("AC3", 2) }
+    if rk_hit_any(low, norm, ["aac", "aac2", "aac5"]) { return ("AAC", 1) }
+    ("", 0)
+}
+
+// ---------------------------------------------------------------------------
+// Size hints and display
+// ---------------------------------------------------------------------------
+
+priv fn rk_try_size(s: str, at: u64) -> RkSizeRes {
+    let none = RkSizeRes {}
+    if at >= s.len() || !rk_is_digit(s.byte(at)) { return none }
+    let i = at
+    let whole: u64 = 0
+    let digits: u64 = 0
+    while i < s.len() && rk_is_digit(s.byte(i)) {
+        if whole < 1_000_000 {
+            whole = whole * 10 + (s.byte(i) - '0').to_u64()
+            if whole > 1_000_000 { whole = 1_000_000 }
+        }
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return none }
+
+    let frac: u64 = 0
+    let scale: u64 = 1
+    if i < s.len() && s.byte(i) == '.' {
+        let dot = i
+        i += 1
+        let frac_start = i
+        while i < s.len() && rk_is_digit(s.byte(i)) {
+            if scale < 1_000_000 {
+                frac = frac * 10 + (s.byte(i) - '0').to_u64()
+                scale *= 10
+            }
+            i += 1
+        }
+        if i == frac_start { i = dot }
+    }
+
+    let unit_at = rk_skip_space(s, i)
+    let unit: u64 = 0
+    let unit_end: u64 = 0
+    if rk_word_at(s, unit_at, "gib") || rk_word_at(s, unit_at, "gb") {
+        unit = 1_073_741_824
+        unit_end = if rk_word_at(s, unit_at, "gib") { unit_at + 3 } else { unit_at + 2 }
+    } else if rk_word_at(s, unit_at, "mib") || rk_word_at(s, unit_at, "mb") {
+        unit = 1_048_576
+        unit_end = if rk_word_at(s, unit_at, "mib") { unit_at + 3 } else { unit_at + 2 }
+    } else if rk_word_at(s, unit_at, "tib") || rk_word_at(s, unit_at, "tb") {
+        unit = 1_099_511_627_776
+        unit_end = if rk_word_at(s, unit_at, "tib") { unit_at + 3 } else { unit_at + 2 }
+    } else if rk_word_at(s, unit_at, "kib") || rk_word_at(s, unit_at, "kb") {
+        unit = 1024
+        unit_end = if rk_word_at(s, unit_at, "kib") { unit_at + 3 } else { unit_at + 2 }
+    }
+    if unit == 0 { return none }
+
+    let bytes = whole * unit + (frac * unit) / scale
+    RkSizeRes { ok: true, bytes, end: unit_end }
+}
+
+priv fn rk_scan_size(low: str) -> u64 {
+    let i: u64 = 0
+    while i < low.len() {
+        if rk_is_digit(low.byte(i)) && (i == 0 || !rk_is_alnum(low.byte(i - 1))) {
+            let res = rk_try_size(low, i)
+            if res.ok { return res.bytes }
+        }
+        i += 1
+    }
+    0
+}
+
+// 0..900 points. 0 bytes (unknown) is neutral 300; plausible sizes for the
+// detected resolution get the full 900; tiny and absurdly large sizes taper.
+priv fn rk_size_points(size: u64, rank: u64) -> u64 {
+    if size == 0 { return 300 }
+    let min_ok: u64 = 150 * RK_MIB
+    let max_ok: u64 = 8 * RK_GIB
+    match rank {
+        5 => {
+            min_ok = 8 * RK_GIB
+            max_ok = 80 * RK_GIB
+        }
+        4 => {
+            min_ok = 3 * RK_GIB
+            max_ok = 30 * RK_GIB
+        }
+        3 => {
+            min_ok = 700 * RK_MIB
+            max_ok = 20 * RK_GIB
+        }
+        2 => {
+            min_ok = 300 * RK_MIB
+            max_ok = 6 * RK_GIB
+        }
+        1 => {
+            min_ok = 100 * RK_MIB
+            max_ok = 2 * RK_GIB
+        }
+        _ => {}
+    }
+    if size < min_ok { return size * 900 / min_ok }
+    if size <= max_ok { return 900 }
+    let over = size - max_ok
+    let span = max_ok * 3
+    if over >= span { return 0 }
+    900 - (over * 900) / span
+}
+
+// ---------------------------------------------------------------------------
+// Seeds / peers hints
+// ---------------------------------------------------------------------------
+
+priv fn rk_read_number(s: str, at: u64) -> RkNum {
+    let none = RkNum {}
+    if at >= s.len() { return none }
+    let i = at
+    let digits: u64 = 0
+    let value: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if rk_is_digit(b) {
+            if value < 1_000_000_000 {
+                value = value * 10 + (b - '0').to_u64()
+                if value > 1_000_000_000 { value = 1_000_000_000 }
+            }
+            digits += 1
+            i += 1
+        } else if b == ',' && digits > 0 && i + 1 < s.len() && rk_is_digit(s.byte(i + 1)) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 { return none }
+    let mult: u64 = 1
+    if i < s.len() {
+        let b = s.byte(i)
+        if (b == 'k' || b == 'm') && (i + 1 >= s.len() || !rk_is_alnum(s.byte(i + 1))) {
+            mult = if b == 'k' { 1000 } else { 1_000_000 }
+            i += 1
+        }
+    }
+    value = value * mult
+    if value > 1_000_000_000 { value = 1_000_000_000 }
+    RkNum { ok: true, value, start: at, end: i }
+}
+
+priv fn rk_count_after_marker(s: str, marker: str) -> i64 {
+    let from: u64 = 0
+    while from + marker.len() <= s.len() {
+        let idx = rk_find_span_from(s, marker, from)
+        if idx < 0 { return -1 }
+        let at = idx.to_u64() + marker.len()
+        let pos = rk_skip_space(s, at)
+        if pos < s.len() && (s.byte(pos) == ':' || s.byte(pos) == '=') {
+            pos = rk_skip_space(s, pos + 1)
+        }
+        let num = rk_read_number(s, pos)
+        if num.ok { return num.value.to_i64() }
+        from = idx.to_u64() + 1
+    }
+    -1
+}
+
+// Recognises "seeds: 12", "seeds 12", "12 seeds", "S: 12", "P: 3", "S:12/P:3",
+// "peers: 4", "leechers 2", plus the person emoji counts. Number positions are
+// consumed so a value belonging to one label is never reused by the other.
+priv fn rk_scan_counts(low: str) -> RkCounts {
+    let seeds: i64 = -1
+    let peers: i64 = -1
+    let consumed: Vec<u64> = []
+    let i: u64 = 0
+    while i < low.len() {
+        let prev_ok = i == 0 || !rk_is_alnum(low.byte(i - 1))
+        let kind: u64 = 0
+        let wlen: u64 = 0
+        if prev_ok {
+            if rk_word_at(low, i, "seeders") {
+                kind = 1
+                wlen = 7
+            } else if rk_word_at(low, i, "seeder") {
+                kind = 1
+                wlen = 6
+            } else if rk_word_at(low, i, "seeds") {
+                kind = 1
+                wlen = 5
+            } else if rk_word_at(low, i, "seed") {
+                kind = 1
+                wlen = 4
+            } else if rk_word_at(low, i, "leechers") {
+                kind = 2
+                wlen = 8
+            } else if rk_word_at(low, i, "leecher") {
+                kind = 2
+                wlen = 7
+            } else if rk_word_at(low, i, "leech") {
+                kind = 2
+                wlen = 5
+            } else if rk_word_at(low, i, "peers") {
+                kind = 2
+                wlen = 5
+            } else if rk_word_at(low, i, "peer") {
+                kind = 2
+                wlen = 4
+            } else {
+                let b = low.byte(i)
+                if b == 's' || b == 'p' {
+                    let after0 = rk_skip_space(low, i + 1)
+                    if after0 < low.len() && (low.byte(after0) == ':' || low.byte(after0) == '=') {
+                        kind = if b == 's' { 1 } else { 2 }
+                        wlen = 1
+                    }
+                }
+            }
+        }
+        if kind == 0 {
+            i += 1
+            continue
+        }
+
+        let kend = i + wlen
+        let after = rk_skip_space(low, kend)
+        let has_sep = after < low.len() && (low.byte(after) == ':' || low.byte(after) == '=')
+        let got = RkNum {}
+        if has_sep {
+            let num = rk_read_number(low, rk_skip_space(low, after + 1))
+            if num.ok && !consumed.contains(num.start) { got = num }
+        } else if wlen > 1 {
+            // Count before a word label: "12 seeds", "1,234 seeders".
+            let p = i
+            while p > 0 && rk_is_space(low.byte(p - 1)) { p -= 1 }
+            if p > 0 && rk_is_digit(low.byte(p - 1)) {
+                let st = p
+                while st > 0 {
+                    let c = low.byte(st - 1)
+                    if rk_is_digit(c) || c == ',' { st -= 1 } else { break }
+                }
+                let boundary = st == 0 || !rk_is_alnum(low.byte(st - 1))
+                if boundary {
+                    let num = rk_read_number(low, st)
+                    if num.ok && num.end == p && !consumed.contains(num.start) { got = num }
+                }
+            }
+            // Or count after a word label: "seeds 12", "peers 3".
+            if !got.ok {
+                let num = rk_read_number(low, after)
+                if num.ok && !consumed.contains(num.start) { got = num }
+            }
+        }
+        if got.ok {
+            consumed.push(got.start)
+            let v = got.value.to_i64()
+            if kind == 1 {
+                if seeds < 0 { seeds = v }
+            } else {
+                if peers < 0 { peers = v }
+            }
+        }
+        i = kend
+    }
+    if seeds < 0 { seeds = rk_count_after_marker(low, "👤") }
+    if peers < 0 { peers = rk_count_after_marker(low, "👥") }
+    RkCounts { seeds, peers }
+}
+
+// 0..90 points for torrent swarm health. Unknown swarm is neutral 8; known
+// seeds grow quickly to 75, peers add up to 15, and cached adds 1 in rk_score.
+priv fn rk_seeds_points(seeds: i64, peers: i64) -> u64 {
+    if seeds < 0 && peers < 0 { return 8 }
+    let s = if seeds > 0 { seeds } else { 0 }
+    let pts: u64 = if s <= 20 {
+        s.to_u64()
+    } else if s <= 100 {
+        20 + (s - 20).to_u64() / 4
+    } else if s <= 500 {
+        40 + (s - 100).to_u64() * 35 / 400
+    } else {
+        75
+    }
+    let p = if peers > 0 { peers } else { 0 }
+    let capped_peers = if p > 100 { 100 } else { p }
+    pts += capped_peers.to_u64() * 15 / 100
+    if pts > 90 { 90 } else { pts }
+}
+
+// ---------------------------------------------------------------------------
+// Cached / language hints
+// ---------------------------------------------------------------------------
+
+priv fn rk_is_tag_mark(b: u8) -> bool {
+    b == '[' || b == ']' || b == '(' || b == ')' || b == '{' || b == '}' ||
+    b == '|' || b == ':' || b == '=' || b == '/' || b == '+' || b == ','
+}
+
+priv fn rk_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b - 'A' + 'a' } else { b }
+}
+
+// Case-insensitive token match that requires one of the surrounding characters
+// to be explicit punctuation (so "[RD]", "RD:", "|AD|" count but "AD 2024"
+// and ordinary words do not).
+priv fn rk_has_bracket_tag(s: str, tag: str) -> bool {
+    let m = tag.len()
+    if m == 0 || m > s.len() { return false }
+    let i: u64 = 0
+    while i + m <= s.len() {
+        let ok = true
+        let j: u64 = 0
+        while j < m {
+            if rk_ascii_lower(s.byte(i + j)) != rk_ascii_lower(tag.byte(j)) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            let before_ok = i == 0 || !rk_is_alnum(s.byte(i - 1))
+            let after_at = i + m
+            let after_ok = after_at >= s.len() || !rk_is_alnum(s.byte(after_at))
+            if before_ok && after_ok {
+                let left = i > 0 && rk_is_tag_mark(s.byte(i - 1))
+                let right = after_at < s.len() && rk_is_tag_mark(s.byte(after_at))
+                if left || right { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn rk_detect_cached(flag: bool, text: RkCachedText) -> bool {
+    if flag { return true }
+    if rk_contains_span(text.orig, "⚡") { return true }
+    if rk_hit_any(text.low, text.norm, [
+        "cached", "real-debrid", "realdebrid", "alldebrid", "premiumize", "debrid",
+    ]) {
+        return true
+    }
+    // Explicit RD/AD/PM service tags in source or description are hints, not
+    // certainty. They are not read from titles, so "AD 2024" stays untouched.
+    if rk_has_token(text.source_low, "rd") || rk_has_token(text.source_low, "ad") ||
+        rk_has_token(text.source_low, "pm") || rk_has_token(text.soft_orig, "RD") {
+        return true
+    }
+    // Weaker hints ignore the title and filename so "Instant Family" is not
+    // labelled Cached; "[RD]" / "AD:" tags still count from the filename.
+    if rk_hit(text.soft_low, text.soft_norm, "instant") { return true }
+    if rk_has_bracket_tag(text.weak_orig, "RD") || rk_has_bracket_tag(text.weak_orig, "AD") {
+        return true
+    }
+    false
+}
+
+priv fn rk_parse_language(orig: str, low: str, norm: str) -> str {
+    if rk_hit(low, norm, "vostfr") { return "VOSTFR" }
+    if rk_hit(low, norm, "truefrench") || rk_hit(low, norm, "true french") { return "TrueFrench" }
+    if rk_hit(low, norm, "subfrench") || rk_hit(low, norm, "sub french") { return "SubFrench" }
+    if rk_hit(low, norm, "multiaudio") || rk_hit(low, norm, "multi audio") { return "Multi Audio" }
+    if rk_hit(low, norm, "dualaudio") || rk_hit(low, norm, "dual audio") || rk_hit(low, norm, "dual-audio") {
+        return "Dual Audio"
+    }
+    if rk_has_token(orig, "FRENCH") { return "French" }
+    if rk_has_token(orig, "MULTI") { return "Multi" }
+    if rk_has_token(orig, "SPANISH") { return "Spanish" }
+    if rk_has_token(orig, "LATINO") { return "Latino" }
+    if rk_has_token(orig, "GERMAN") { return "German" }
+    if rk_has_token(orig, "ITALIAN") { return "Italian" }
+    if rk_has_token(orig, "JAPANESE") { return "Japanese" }
+    if rk_has_token(orig, "KOREAN") { return "Korean" }
+    if rk_has_token(orig, "HINDI") { return "Hindi" }
+    if rk_has_token(orig, "RUSSIAN") { return "Russian" }
+    if rk_has_token(orig, "PORTUGUESE") { return "Portuguese" }
+    if rk_has_token(orig, "TAMIL") { return "Tamil" }
+    if rk_has_token(orig, "TELUGU") { return "Telugu" }
+    if rk_has_token(orig, "DUAL") { return "Dual Audio" }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Safety classification
+// ---------------------------------------------------------------------------
+
+// 2 = rejected by Balanced and Strict, 1 = rejected by Strict only, 0 = clean.
+priv fn rk_classify_safety(
+    low: str,
+    norm: str,
+    cam: bool,
+    telesync: bool,
+    telecine: bool,
+) -> (u64, str) {
+    if cam || telesync || telecine { return (2, "cam release") }
+    if rk_hit_any(low, norm, [
+        "fake", "faked", "faker", "fakes", "faking",
+        "scam", "scams", "scammer", "scammers", "scamming",
+        "fraud", "fraudulent", "counterfeit",
+    ]) {
+        return (2, "fake or scam")
+    }
+    if rk_hit_any(low, norm, [
+        "spam", "spams", "spammer", "spamming",
+        "malware", "virus", "trojan", "ransomware", "phishing", "adware", "spyware",
+        "keygen", "warez", "nulled", "botnet",
+    ]) {
+        return (2, "spam or malware")
+    }
+    if rk_hit_any(low, norm, [
+        "password", "passwords", "passwd", "passcode", "encrypted",
+        "password protected", "password-protected", "protected archive",
+    ]) {
+        return (1, "password-protected junk")
+    }
+    if rk_hit_any(low, norm, [
+        "porn", "porno", "xxx", "nsfw", "hentai", "onlyfans", "adult",
+        "brazzers", "xhamster", "xnxx", "xvideos",
+    ]) {
+        return (1, "adult content")
+    }
+    if rk_hit_any(low, norm, [
+        "ebook", "ebooks", "epub", "mobi", "pdf", "mp3", "flac", "wav",
+        "apk", "exe", "dmg", "msi", "installer", "software", "crack",
+        "cracked", "serial", "ubuntu", "debian", "fedora", "windows 10",
+        "windows 11", "microsoft office", "ms office", "photoshop",
+        "autocad", "matlab",
+    ]) {
+        return (1, "non-video junk")
+    }
+    (0, "")
+}

@@ -49,7 +49,55 @@ priv fn clear_cards(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Se
         if card.image.raw != 0 { sh.release_image(card.image) }
     }
     s.cards.clear()
+    for cards in s.home.cards {
+        for card in cards {
+            if card.image.raw != 0 { sh.release_image(card.image) }
+        }
+    }
+    s.home.cards.clear()
+    s.home.art_slots.clear()
     s.revision += 1
+}
+
+priv fn home_launch_art(mut s: State, mut rt: Runtime, cols: u64) needs { Services } {
+    if s.page.route != "home" { return }
+    let c: u64 = std.num.max(cols, 1u64)
+    let slots: Vec<ArtSlot> = []
+    let args: Vec<str> = ["${rt.cache}/Posters"]
+    let any = false
+    for pass in 0..2u64 {
+        for si in 0..s.home.shelves.len() {
+            if slots.len() >= HOME_ART_LIMIT { break }
+            let total: u64 = s.home.shelves[si].items.len()
+            let raw_page: u64 = if si < s.home.pages.len() { s.home.pages[si] } else { 0u64 }
+            let page: u64 = shelf_clamp_page(raw_page, total, c)
+            let start: u64 = page * c
+            let end: u64 = if pass == 0u64 { std.num.min(total, start + c) } else { total }
+            let from: u64 = if pass == 0u64 { start } else { 0u64 }
+            for ii in from..end {
+                if slots.len() >= HOME_ART_LIMIT { break }
+                let slot = ArtSlot { shelf: si, index: ii }
+                if slots.contains(slot) { continue }
+                if si >= s.home.cards.len() || ii >= s.home.cards[si].len() { continue }
+                if s.home.cards[si][ii].image.raw != 0u64 { continue }
+                let poster = s.home.shelves[si].items[ii].poster
+                if !poster.starts_with("https://") || poster.len() >= 2048 { continue }
+                slots.push(slot)
+                args.push(poster.clone())
+                any = true
+            }
+        }
+    }
+    s.home.art_slots = move slots
+    if any { launch(mut rt.posters, "${rt.bin}/bloodstream-posters", args) }
+}
+
+pub fn refresh_cache_budget(mut s: State, rt: Runtime) needs { Services } {
+    if !s.playing {
+        let max_bytes = s.prefs.cache_limit_mb * 1024u64 * 1024u64
+        let _ = enforce_budget(rt.cache, max_bytes, [])
+    }
+    s.cache_bytes = cache_usage(rt.cache).total_bytes
 }
 
 priv fn show(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services } {
@@ -57,6 +105,13 @@ priv fn show(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services 
     s.page_ms = s.now_ms
     s.elapsed_ms = 0
     s.animate_until = s.now_ms + 880
+    if s.page.route == "home" {
+        prepare_stage(mut s, mut rt, mut sh)
+        let records = library_list(rt.db, "all", "")
+        populate_home_cards(mut s, records)
+        home_launch_art(mut s, mut rt, 6u64)
+        return
+    }
     if s.page.offset >= s.page.items.len() { s.page.offset = 0 }
     prepare_stage(mut s, mut rt, mut sh)
     let args: Vec<str> = ["${rt.cache}/Posters"]
@@ -71,7 +126,7 @@ priv fn show(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Services 
         if !url.is_empty() { any = true }
         args.push(move url)
     }
-    if any && (catalog(s.page.route) || is_library(s.page.route)) {
+    if any && is_grid(s.page.route) {
         launch(mut rt.posters, "${rt.bin}/bloodstream-posters", args)
     }
 }
@@ -97,7 +152,8 @@ priv fn reload(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Service
         for rec in library_list(rt.db, r, query) {
             if (try std.json.decode<Item>(rec.data)) is .Ok(item) { s.page.items.push(item.clone()) }
         }
-    } else if catalog(r) { request(mut s, mut rt, "catalog", r, query) }
+    } else if r == "home" { request(mut s, mut rt, HOME_ACTION, "", "") }
+    else if catalog(r) { request(mut s, mut rt, "catalog", r, query) }
     else if r == "addons" { request(mut s, mut rt, "installed", "", "") }
     else if r == "calendar" {
         let shows: Vec<Item> = []
@@ -110,8 +166,13 @@ priv fn reload(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Service
         if !shows.is_empty() { request(mut s, mut rt, "calendar", std.json.encode(shows), "") }
     }
     else if r == "episodes" { request(mut s, mut rt, "details", kind, id) }
-    else if r == "streams" { request(mut s, mut rt, "streams", kind, id) }
+    else if r == "streams" {
+        if s.page.selected.id.is_empty() && linked(s.page.selected.source) {
+            s.page.items.push(s.page.selected.clone())
+        } else { request(mut s, mut rt, "streams", kind, id) }
+    }
     else if r == "subtitles" { request(mut s, mut rt, "subtitles", kind, id) }
+    if r == "settings" { refresh_cache_budget(mut s, rt) }
     show(mut s, mut rt, mut sh)
 }
 
@@ -170,10 +231,82 @@ priv fn select_item(mut s: State, mut rt: Runtime, mut sh: ui.Window, i: u64) ne
     }
 }
 
+priv fn open_detail(mut s: State, mut rt: Runtime, mut sh: ui.Window, item: Item) needs { Services } {
+    let series = item.r#type == "series"
+    let route = if series { "episodes" } else { "streams" }
+    let old = std.mem.replace(mut s.page, Page { route, selected: item.clone() })
+    s.back.push(move old)
+    s.field = ""
+    reload(mut s, mut rt, mut sh)
+}
+
+priv fn step_shelf(
+    mut s: State,
+    mut rt: Runtime,
+    shelf_i: u64,
+    next: bool,
+    cols: u64,
+) needs { Services } {
+    if shelf_i >= s.home.shelves.len() { return }
+    let total = s.home.shelves[shelf_i].items.len()
+    if total == 0u64 { return }
+    let c = std.num.max(cols, 1u64)
+    if s.home.pages.len() <= shelf_i {
+        let missing = shelf_i + 1u64 - s.home.pages.len()
+        for i in 0..missing {
+            s.home.pages.push(0u64)
+            let _ = i
+        }
+    }
+    let cur = s.home.pages[shelf_i]
+    let dest = shelf_page_step(cur, next, total, c)
+    if dest == cur { return }
+    s.home.pages[shelf_i] = dest
+    s.animate_until = s.now_ms + 420
+    home_launch_art(mut s, mut rt, c)
+}
+
+priv fn see_all_shelf(mut s: State, mut rt: Runtime, mut sh: ui.Window, shelf_i: u64) needs { Services } {
+    if shelf_i >= s.home.shelves.len() { return }
+    let shelf = s.home.shelves[shelf_i].clone()
+    s.field = ""
+    s.error = ""
+    rt.auto_next = false
+    if shelf.kind == "continue" {
+        let old = std.mem.replace(mut s.page, Page { route: "continue" })
+        s.back.push(move old)
+        reload(mut s, mut rt, mut sh)
+    } else {
+        let old = std.mem.replace(mut s.page, Page {
+            route: "shelf",
+            items: shelf.items.clone(),
+            shelf_title: shelf.title.clone(),
+            shelf_addon: shelf.addon.clone(),
+        })
+        s.back.push(move old)
+        s.loading = false
+        show(mut s, mut rt, mut sh)
+    }
+}
+
+priv fn open_home_item(
+    mut s: State,
+    mut rt: Runtime,
+    mut sh: ui.Window,
+    shelf_i: u64,
+    item_i: u64,
+) needs { Services } {
+    if shelf_i >= s.home.shelves.len() { return }
+    if item_i >= s.home.shelves[shelf_i].items.len() { return }
+    let item = s.home.shelves[shelf_i].items[item_i].clone()
+    open_detail(mut s, mut rt, mut sh, item)
+}
+
 priv fn navigate(mut s: State, mut rt: Runtime, mut sh: ui.Window, route: str) needs { Services } {
+    let target = if route == "library" { "continue" } else { route.clone() }
     s.field = ""
     s.back.clear()
-    s.page = Page { route: route.clone() }
+    s.page = Page { route: target }
     rt.auto_next = false
     reload(mut s, mut rt, mut sh)
 }
@@ -182,7 +315,7 @@ priv fn submit(mut s: State, mut rt: Runtime, mut sh: ui.Window) needs { Service
     let arg = s.field.trim()
     if s.page.route == "link" {
         if linked(arg) { start(mut s, mut rt, direct(arg), []); s.field = "" }
-        else { s.error = "Enter a magnet link or an HTTP(S) URL." }
+        else { s.error = "Enter a stream URL." }
     } else if s.page.route == "addons" {
         if arg.is_empty() { s.error = "Enter a manifest URL."; return }
         s.field = ""
@@ -211,7 +344,7 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
                 s.field = s.page.query.clone()
                 if is_library(s.page.route) { reload(mut s, mut rt, mut sh) }
                 else { show(mut s, mut rt, mut sh) }
-            } else if s.page.route == "link" { navigate(mut s, mut rt, mut sh, "movie") }
+            } else if s.page.route == "link" { navigate(mut s, mut rt, mut sh, "home") }
         }
         .SubtitleFile => {
             let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Use subtitles") }) ?? .None
@@ -273,6 +406,11 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
         }
         .Theme => s.prefs.light = !s.prefs.light
         .Motion => s.prefs.reduce_motion = !s.prefs.reduce_motion
+        .Safety => s.prefs.safety = (s.prefs.safety + 1) % 3
+        .CacheLimit => {
+            s.prefs.cache_limit_mb = next_cache_limit(s.prefs.cache_limit_mb)
+            refresh_cache_budget(mut s, rt)
+        }
         .Feature(index) => change_feature(mut s, index)
         .Autoplay => s.prefs.autoplay = !s.prefs.autoplay
         .Quality => s.prefs.quality = (s.prefs.quality + 1) % 4
@@ -295,8 +433,12 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
             s.confirm_cache = false
             stop_child(mut rt.posters)
             stop_child(mut rt.backdrops)
-            if clear_cache(rt.cache) { s.status = "Poster and torrent caches cleared." }
+            if clear_cache(rt.cache) { s.status = "Artwork and torrent caches cleared." }
             else { s.error = "Could not clear the cache. Check folder permissions." }
+            refresh_cache_budget(mut s, rt)
         }
+        .ShelfItem { shelf, item } => open_home_item(mut s, mut rt, mut sh, shelf, item)
+        .ShelfStep { shelf, next, cols } => step_shelf(mut s, mut rt, shelf, next, cols)
+        .SeeAll(shelf) => see_all_shelf(mut s, mut rt, mut sh, shelf)
     }
 }
