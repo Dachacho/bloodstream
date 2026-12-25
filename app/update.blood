@@ -5,12 +5,12 @@ namespace app
 // version checks, URL allow-listing, staging/verification policy, and the
 // backup/rollback swap helper.
 
-pub const APP_VERSION: str = "0.1.0"
+pub const APP_VERSION: str = "0.1.1"
 pub const APP_BUNDLE_ID: str = "local.bloodstream.player"
 pub const UPDATE_FEED_URL: str = "https://api.github.com/repos/Dachacho/bloodstream/releases/latest"
 pub const UPDATE_DOWNLOAD_BASE: str = "https://github.com/Dachacho/bloodstream/releases/download/"
 pub const MAX_UPDATE_BYTES: u64 = 268435456u64
-pub const UPDATE_USER_AGENT: str = "Bloodstream-Updater/0.1.0"
+pub const UPDATE_USER_AGENT: str = "Bloodstream-Updater/0.1.1"
 
 pub const UPDATE_IDLE: u64 = 0
 pub const UPDATE_CHECKING: u64 = 1

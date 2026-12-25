@@ -7,7 +7,7 @@ BREW := /opt/homebrew
 LTFLAGS := $(shell pkg-config --cflags libtorrent-rasterbar)
 NATIVE := -std=c++17 -O2 -Wall -Wextra -I$(BREW)/include -Inative
 MODULES := app addons posters player
-VERSION := 0.1.0
+VERSION := 0.1.1
 DIST := build/Bloodstream-$(VERSION)-arm64.zip
 
 .PHONY: all run check test smoke bundle dist $(MODULES)
