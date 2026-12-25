@@ -189,6 +189,8 @@ pub enum Msg {
     SubDelay
     PlayBest
     PlayEpisode(u64)
+    CheckUpdate
+    InstallUpdate
 }
 
 @derive(std.Json)
@@ -262,6 +264,18 @@ pub struct State {
     // Best-effort background subtitle lookup for the current stream list.
     pub auto_sub_fetch: bool = false
     pub auto_sub_key: str = ""
+    // Installed app version and in-app updater state.
+    pub app_version: str = ""
+    pub update_phase: u64 = 0
+    pub update_error: bool = false
+    pub update_version: str = ""
+    pub update_tag: str = ""
+    pub update_asset: str = ""
+    pub update_url: str = ""
+    pub update_size: u64 = 0
+    pub update_status: str = ""
+    pub update_loopback: bool = false
+    pub quit: bool = false
 }
 
 pub const BATCH: u64 = 36
@@ -354,6 +368,26 @@ pub fn browser_url_valid(raw: str) -> bool {
     if host.len() == 0 { return false }
     if scheme_len == 7u64 && !browser_loopback(host) { return false }
     true
+}
+
+// True only for clean HTTP(S) URLs whose authority is a loopback host.
+// Used to permit local update-feed and release-serving tests without letting
+// an environment override point production updates at arbitrary hosts.
+pub fn loopback_http_url(raw: str) -> bool {
+    if !browser_url_valid(raw) { return false }
+    let lower = std.text.ascii_lower_str(raw)
+    let scheme_len = if lower.starts_with("https://") { 8u64 } else { 7u64 }
+    if raw.len() <= scheme_len { return false }
+    let rest = raw[scheme_len..raw.len()]
+    let auth_end = for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { break i }
+    } else {
+        rest.len()
+    }
+    if auth_end == 0 { return false }
+    let authority = rest[0..auth_end].clone()
+    browser_loopback(browser_host(authority))
 }
 
 // Prefer a word boundary for two-line copy without letting a long first

@@ -7,23 +7,30 @@ pub linear struct Runtime {
     pub root: str
     pub cache: str
     pub db: str
+    pub bundle: str = ""
+    pub app_version: str = APP_VERSION
+    pub app_bundle_id: str = APP_BUNDLE_ID
     pub fetch: Child = Child {}
     pub posters: Child = Child {}
     pub backdrops: Child = Child {}
     pub player: Child = Child {}
+    pub update: Child = Child {}
     pub response: str = ""
     pub session: Session = Session {}
     pub auto_next: bool = false
     pub headless: bool = false
     pub fetch_action: str = ""
+    pub update_response: str = ""
+    pub update_kind: str = ""
 }
 
 pub fn shutdown(move rt: Runtime) needs { std.sys.Process } {
-    let Runtime { fetch, posters, backdrops, player, .. } = move rt
+    let Runtime { fetch, posters, backdrops, player, update, .. } = move rt
     close_child(move fetch)
     close_child(move posters)
     close_child(move backdrops)
     close_child(move player)
+    close_child(move update)
 }
 
 priv fn launch(mut target: Child, exe: str, args: Vec<str>) needs { std.sys.Process } {
@@ -885,6 +892,8 @@ pub fn act(mut s: State, mut rt: Runtime, mut sh: ui.Window, move msg: Msg) need
                 s.error = "Could not export backup. Check folder permissions."
             }
         }
+        .CheckUpdate => request_update_check(mut s, mut rt),
+        .InstallUpdate => request_update_install(mut s, mut rt),
         .ImportBackup => {
             let home = std.sys.Env.var("HOME") ?? ""
             let default_path = backup_default_path(home)

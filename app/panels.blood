@@ -780,6 +780,46 @@ priv fn pn_settings(mut v: ui.View<Msg>, p: Palette, s: State, available: f32) {
                 }
             }
         }
+        v.col("updates", ui.Box { gap: 5.0 }) { mut v =>
+            pn_section_label(mut v, p, "eyebrow", "UPDATES")
+            let update_card = v.style(ui.Style {
+                radius: 10.0, bg: .Some(p.bg),
+            })
+            v.col("update-card", ui.Box {
+                style: update_card, gap: 10.0, pad: ui.Insets.xy(14.0, 12.0),
+            }) { mut v =>
+                v.row("copy-row", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                    pn_symbol(mut v, "icon", "arrow.triangle.2.circlepath", 15.0, p.quiet)
+                    let current = if s.app_version.is_empty() { APP_VERSION.clone() } else { s.app_version.clone() }
+                    v.col("copy", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        label(mut v, "title", "Bloodstream ${current}", 14.5, ui.FACE_SEMIBOLD, p.ink)
+                        let detail = if s.update_status.is_empty() {
+                            "Check GitHub Releases for a newer version and install it without leaving the app."
+                        } else {
+                            s.update_status.clone()
+                        }
+                        let detail_color = if s.update_error || s.update_phase == UPDATE_AVAILABLE { p.accent } else { p.quiet }
+                        label(mut v, "detail", detail, 12.5, ui.FACE_REGULAR, detail_color)
+                    }
+                }
+                v.row("update-actions", ui.Box {
+                    w: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 27.0 },
+                }) { mut v =>
+                    if s.update_phase == UPDATE_CHECKING {
+                        button(mut v, p, "check-update", "Checking…", false, .CheckUpdate)
+                    } else if s.update_phase == UPDATE_DOWNLOADING || s.update_phase == UPDATE_VERIFYING || s.update_phase == UPDATE_INSTALLING {
+                        let busy = if s.update_phase == UPDATE_DOWNLOADING { "Downloading…" } else if s.update_phase == UPDATE_VERIFYING { "Verifying…" } else { "Installing…" }
+                        button(mut v, p, "update-busy", busy, false, .CheckUpdate)
+                    } else if s.update_phase == UPDATE_AVAILABLE {
+                        button(mut v, p, "install-update", "Install & Relaunch", true, .InstallUpdate)
+                        button(mut v, p, "check-update", "Check again", false, .CheckUpdate)
+                    } else {
+                        let label = if s.update_phase == UPDATE_UP_TO_DATE || s.update_error { "Check again" } else { "Check for updates" }
+                        button(mut v, p, "check-update", label, true, .CheckUpdate)
+                    }
+                }
+            }
+        }
         v.col("keyboard", ui.Box { gap: 10.0 }) { mut v =>
             pn_section_label(mut v, p, "eyebrow", "KEYBOARD")
             v.col("app-keys", ui.Box { gap: 7.0, pad: ui.Insets.xy(14.0, 2.0) }) { mut v =>

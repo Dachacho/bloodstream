@@ -1,0 +1,141 @@
+namespace app
+
+test "semantic update versions parse strictly and compare" {
+    let v = parse_update_version("v0.2.0") ?? UpdateVersion {}
+    assert v.major == 0u64 && v.minor == 2u64 && v.patch == 0u64
+    assert update_version_label(v) == "0.2.0"
+    assert parse_update_version("0.1.0") is .Some(_)
+    assert parse_update_version(" V1.2.3 ") is .Some(_)
+    assert parse_update_version("v0.2") is .None
+    assert parse_update_version("v0.2.0.1") is .None
+    assert parse_update_version("v0.2.x") is .None
+    assert parse_update_version("v01.2.3") is .None
+    assert parse_update_version("v0.2.0-beta") is .None
+    assert parse_update_version("") is .None
+    assert parse_update_version("v0.2.0\n") is .Some(_)
+    assert update_version_newer(UpdateVersion { major: 0, minor: 2, patch: 0 }, UpdateVersion { major: 0, minor: 1, patch: 9 })
+    assert update_version_newer(UpdateVersion { major: 1, minor: 0, patch: 0 }, UpdateVersion { major: 0, minor: 9, patch: 9 })
+    assert update_version_newer(UpdateVersion { major: 0, minor: 1, patch: 1 }, UpdateVersion { major: 0, minor: 1, patch: 0 })
+    assert !update_version_newer(UpdateVersion { major: 0, minor: 2, patch: 0 }, UpdateVersion { major: 0, minor: 2, patch: 0 })
+    assert !update_version_newer(UpdateVersion { major: 0, minor: 1, patch: 0 }, UpdateVersion { major: 0, minor: 2, patch: 0 })
+}
+
+test "update release evaluation accepts only newer verified packages" {
+    let release = r#"{
+      "url": "https://api.github.com/repos/Dachacho/bloodstream/releases/1",
+      "tag_name": "v0.2.0",
+      "name": "Bloodstream v0.2.0",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {"name": "Bloodstream-0.2.0-arm64.zip", "size": 36700160,
+         "browser_download_url": "https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip"},
+        {"name": "checksums.txt", "size": 120,
+         "browser_download_url": "https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/checksums.txt"}
+      ]
+    }"#
+    let choice = evaluate_update_release(release, "0.1.0", false)
+    assert choice.ok && choice.available
+    assert choice.latest == "0.2.0" && choice.version == "0.2.0" && choice.tag == "v0.2.0"
+    assert choice.asset == "Bloodstream-0.2.0-arm64.zip"
+    assert choice.url == "https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip"
+    assert choice.size == 36700160u64
+
+    let same = evaluate_update_release(release, "0.2.0", false)
+    assert same.ok && !same.available && same.latest == "0.2.0" && same.url.is_empty()
+    let newer_installed = evaluate_update_release(release, "v0.3.0", false)
+    assert newer_installed.ok && !newer_installed.available
+    let bad_current = evaluate_update_release(release, "unknown", false)
+    assert !bad_current.ok && !bad_current.available
+    assert !evaluate_update_release("{not json", "0.1.0", false).ok
+    assert !evaluate_update_release("{\"tag_name\":\"v0.2.0\"}", "0.1.0", false).ok
+}
+
+test "update release rejects draft prerelease bad tags and unverified assets" {
+    let draft = r#"{"tag_name":"v0.2.0","draft":true,"assets":[]}"#
+    assert !evaluate_update_release(draft, "0.1.0", false).ok
+    let prerelease = r#"{"tag_name":"v0.2.0","prerelease":true,"assets":[]}"#
+    assert !evaluate_update_release(prerelease, "0.1.0", false).ok
+    let bad_tag = r#"{"tag_name":"v0.2","assets":[]}"#
+    assert !evaluate_update_release(bad_tag, "0.1.0", false).ok
+    let wrong_host = r#"{"tag_name":"v0.2.0","assets":[{"name":"Bloodstream-0.2.0-arm64.zip","size":10,"browser_download_url":"https://github.com.evil/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip"}]}"#
+    assert !evaluate_update_release(wrong_host, "0.1.0", false).ok
+    let http_url = r#"{"tag_name":"v0.2.0","assets":[{"name":"Bloodstream-0.2.0-arm64.zip","size":10,"browser_download_url":"http://github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip"}]}"#
+    assert !evaluate_update_release(http_url, "0.1.0", false).ok
+    let wrong_arch = r#"{"tag_name":"v0.2.0","assets":[{"name":"Bloodstream-0.2.0-x64.zip","size":10,"browser_download_url":"https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-x64.zip"}]}"#
+    assert !evaluate_update_release(wrong_arch, "0.1.0", false).ok
+    let wrong_tag_url = r#"{"tag_name":"v0.2.0","assets":[{"name":"Bloodstream-0.2.0-arm64.zip","size":10,"browser_download_url":"https://github.com/Dachacho/bloodstream/releases/download/v0.1.0/Bloodstream-0.2.0-arm64.zip"}]}"#
+    assert !evaluate_update_release(wrong_tag_url, "0.1.0", false).ok
+    let huge = r#"{"tag_name":"v0.2.0","assets":[{"name":"Bloodstream-0.2.0-arm64.zip","size":999999999,"browser_download_url":"https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip"}]}"#
+    assert !evaluate_update_release(huge, "0.1.0", false).ok
+    let extra = r#"{"tag_name":"v0.2.0","assets":[{"name":"Bloodstream-0.2.0-arm64.zip","size":10,"browser_download_url":"https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip?download=1"}]}"#
+    assert !evaluate_update_release(extra, "0.1.0", false).ok
+}
+
+test "loopback update feeds are restricted to loopback asset URLs" {
+    assert loopback_http_url("http://127.0.0.1:8123/releases/latest")
+    assert loopback_http_url("http://localhost:9000/pkg.zip")
+    assert loopback_http_url("http://[::1]:9000/pkg.zip")
+    assert loopback_http_url("https://127.0.0.1/pkg.zip")
+    assert !loopback_http_url("http://example.com/pkg.zip")
+    assert !loopback_http_url("http://localhost.evil.example/pkg.zip")
+    assert !loopback_http_url("https://user:pass@localhost/pkg.zip")
+    assert !loopback_http_url("file:///tmp/pkg.zip")
+    let local = r#"{"tag_name":"v0.2.0","assets":[{"name":"Bloodstream-0.2.0-arm64.zip","size":1234,"browser_download_url":"http://127.0.0.1:8123/Bloodstream-0.2.0-arm64.zip"}]}"#
+    let allowed = evaluate_update_release(local, "0.1.0", true)
+    assert allowed.ok && allowed.available && allowed.url == "http://127.0.0.1:8123/Bloodstream-0.2.0-arm64.zip"
+    assert !evaluate_update_release(local, "0.1.0", false).ok
+    let remote = r#"{"tag_name":"v0.2.0","assets":[{"name":"Bloodstream-0.2.0-arm64.zip","size":1234,"browser_download_url":"https://example.com/Bloodstream-0.2.0-arm64.zip"}]}"#
+    assert !evaluate_update_release(remote, "0.1.0", true).ok
+    let asset = "Bloodstream-0.2.0-arm64.zip"
+    let expected = "https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip"
+    assert valid_update_asset("v0.2.0", asset, expected, false)
+    assert !valid_update_asset("v0.2.0", asset, "https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/other.zip", false)
+    assert !valid_update_asset("v0.2.0", "Bloodstream-0.2.0-x64.zip", expected, false)
+    assert !valid_update_asset("v0.2.0", asset, "https://user@github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip", false)
+    assert valid_update_asset("v0.2.0", asset, "http://127.0.0.1:8123/$asset", true)
+    assert !valid_update_asset("v0.2.0", asset, "http://127.0.0.1:8123/$asset", false)
+}
+
+test "updater curl arguments are direct and protocol-restricted" {
+    let feed = "https://api.github.com/repos/Dachacho/bloodstream/releases/latest"
+    let check = update_check_args(feed)
+    assert check.contains("--fail") && check.contains("--location") && check.contains("--compressed")
+    assert check.contains("--proto") && check.contains("=https") && check.contains("--proto-redir")
+    assert !check.contains("=http,https")
+    assert check[check.len() - 1] == feed
+    let local = update_check_args("http://127.0.0.1:8123/latest")
+    assert local.contains("=http,https")
+    let url = "https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip"
+    let download = update_download_args("/tmp/update.zip", url, false)
+    assert download.contains("--output") && download.contains("/tmp/update.zip")
+    assert download.contains("--max-filesize") && download.contains("${MAX_UPDATE_BYTES}")
+    assert download.contains("=https") && !download.contains("=http,https")
+    assert download[download.len() - 1] == url
+    let local_download = update_download_args("/tmp/update.zip", "http://127.0.0.1:8123/pkg.zip", true)
+    assert local_download.contains("=http,https")
+}
+
+test "update bundle paths and identities are constrained" {
+    assert valid_bundle_path("/Applications/Bloodstream.app")
+    assert valid_bundle_path("/Users/me/My Apps/Bloodstream.app")
+    assert !valid_bundle_path("Bloodstream.app")
+    assert !valid_bundle_path("/tmp/Evil.app")
+    assert !valid_bundle_path("/tmp//Bloodstream.app")
+    assert !valid_bundle_path("/tmp/Bloodstream.app/")
+    assert !valid_bundle_path("/tmp/Bloodstream.app\n")
+    assert valid_bundle_id("local.bloodstream.player")
+    assert !valid_bundle_id("")
+    assert !valid_bundle_id("bad id")
+    assert !valid_bundle_id("bad/id")
+    assert update_asset_name("0.2.0") == "Bloodstream-0.2.0-arm64.zip"
+    assert expected_update_url("v0.2.0", "Bloodstream-0.2.0-arm64.zip") == "https://github.com/Dachacho/bloodstream/releases/download/v0.2.0/Bloodstream-0.2.0-arm64.zip"
+}
+
+test "detached child helper starts without a shell" {
+    provide { std.sys.SystemProcess } {
+        assert start_detached_child("/usr/bin/true", [])
+        assert !start_detached_child("/definitely/not/a/binary", [])
+        assert !start_detached_child("/usr/bin/true", ["bad\0arg"])
+    }
+}

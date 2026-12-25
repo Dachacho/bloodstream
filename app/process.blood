@@ -102,6 +102,38 @@ pub fn start_child(exe: str, args: Vec<str>) -> Child needs { std.sys.Process } 
     return Child { io: std.Option.Some(io), pid: pid, running: true }
 }
 
+/// Spawns `exe` directly in its own detached session and disowns the handle so
+/// the child can outlive this process. Used for the update swap helper.
+pub fn start_detached_child(exe: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    for arg in args {
+        if arg.contains("\0") { return false }
+        std.sys.arg(mut cmd, arg)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: false
+        reset_sigpipe: true
+        detached: true
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        std.Option.Some(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    let .Some(io) = spawned else { return false }
+    match std.sys.IoChild.detach(move io) {
+        .Ok(pid) => pid > 0u32,
+        .Err(err) => {
+            let std.sys.IoDetachError { child, error: _ } = move err
+            std.sys.IoChild.abort(move child)
+            false
+        },
+    }
+}
+
 pub const MAX_STDIN_PAYLOAD: u64 = 65536u64
 
 /// Like `start_child`, but connects stdin to a pipe, writes `stdin_payload`,

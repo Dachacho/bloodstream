@@ -1,0 +1,672 @@
+namespace app
+
+// In-app updater policy and shell-free release handling. Everything except
+// the system tools themselves lives in Blood: release JSON parsing, semantic
+// version checks, URL allow-listing, staging/verification policy, and the
+// backup/rollback swap helper.
+
+pub const APP_VERSION: str = "0.1.0"
+pub const APP_BUNDLE_ID: str = "local.bloodstream.player"
+pub const UPDATE_FEED_URL: str = "https://api.github.com/repos/Dachacho/bloodstream/releases/latest"
+pub const UPDATE_DOWNLOAD_BASE: str = "https://github.com/Dachacho/bloodstream/releases/download/"
+pub const MAX_UPDATE_BYTES: u64 = 268435456u64
+pub const UPDATE_USER_AGENT: str = "Bloodstream-Updater/0.1.0"
+
+pub const UPDATE_IDLE: u64 = 0
+pub const UPDATE_CHECKING: u64 = 1
+pub const UPDATE_UP_TO_DATE: u64 = 2
+pub const UPDATE_AVAILABLE: u64 = 3
+pub const UPDATE_DOWNLOADING: u64 = 4
+pub const UPDATE_VERIFYING: u64 = 5
+pub const UPDATE_INSTALLING: u64 = 6
+pub const UPDATE_ERROR: u64 = 7
+
+@derive(Copy, Eq)
+pub struct UpdateVersion {
+    pub major: u64 = 0
+    pub minor: u64 = 0
+    pub patch: u64 = 0
+}
+
+@derive(std.Json)
+pub struct UpdateAsset {
+    pub name: str = ""
+    pub browser_download_url: str = ""
+    pub size: u64 = 0
+}
+
+@derive(std.Json)
+pub struct UpdateRelease {
+    pub tag_name: str = ""
+    pub draft: bool = false
+    pub prerelease: bool = false
+    pub assets: Vec<UpdateAsset> = []
+}
+
+pub struct ReleaseChoice {
+    pub ok: bool = false
+    pub available: bool = false
+    pub latest: str = ""
+    pub version: str = ""
+    pub tag: str = ""
+    pub asset: str = ""
+    pub url: str = ""
+    pub size: u64 = 0
+    pub message: str = ""
+}
+
+/// Parses `vMAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH`. Rejects missing or
+/// extra components, signs, whitespace and non-numeric text.
+pub fn parse_update_version(raw: str) -> Option<UpdateVersion> {
+    let text = raw.trim()
+    if text.len() > 1 && (text.starts_with("v") || text.starts_with("V")) {
+        text = text[1..text.len()].clone()
+    }
+    let parts = text.split(".")
+    if parts.len() != 3u64 { return .None }
+    let nums: Vec<u64> = []
+    for part in parts {
+        if part.is_empty() || part.len() > 12u64 { return .None }
+        if part.len() > 1u64 && part.byte(0) == 48u8 { return .None }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < 48u8 || b > 57u8 { return .None }
+        }
+        let parsed: Option<u64> = try {
+            std.Option.Some(std.num.parse_u64(part.clone())?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => std.Option.None,
+        }
+        let .Some(n) = parsed else { return .None }
+        nums.push(n)
+    }
+    .Some(UpdateVersion { major: nums[0], minor: nums[1], patch: nums[2] })
+}
+
+pub fn update_version_label(version: UpdateVersion) -> str {
+    "${version.major}.${version.minor}.${version.patch}"
+}
+
+pub fn update_version_newer(latest: UpdateVersion, current: UpdateVersion) -> bool {
+    if latest.major != current.major { return latest.major > current.major }
+    if latest.minor != current.minor { return latest.minor > current.minor }
+    latest.patch > current.patch
+}
+
+pub fn update_asset_name(version: str) -> str {
+    "Bloodstream-${version}-arm64.zip"
+}
+
+pub fn expected_update_url(tag: str, asset: str) -> str {
+    "${UPDATE_DOWNLOAD_BASE}${tag}/${asset}"
+}
+
+/// Release asset URLs are pinned to our repository's release downloads. For
+/// loopback test feeds only clean loopback HTTP(S) URLs are accepted.
+pub fn valid_update_asset(tag: str, asset: str, url: str, loopback_feed: bool) -> bool {
+    let parsed = match parse_update_version(tag.trim()) {
+        .Some(v) => update_version_label(v),
+        .None => return false,
+    }
+    let expected_name = update_asset_name(parsed)
+    if asset != expected_name { return false }
+    if url.is_empty() || url.len() > 2048u64 || url.trim().len() != url.len() { return false }
+    if loopback_feed { return loopback_http_url(url) }
+    let clean_tag = tag.trim()
+    if clean_tag.len() != tag.len() || clean_tag.contains("/") || clean_tag.contains("\\") { return false }
+    url == expected_update_url(clean_tag, expected_name)
+}
+
+/// Evaluates the GitHub `releases/latest` JSON against the installed version.
+/// Draft/prerelease responses, malformed tags and packages that fail the asset
+/// name/URL allow-list are rejected without offering an install.
+pub fn evaluate_update_release(json: str, current_version: str, loopback_feed: bool) -> ReleaseChoice {
+    let current = match parse_update_version(current_version) {
+        .Some(v) => v,
+        .None => return ReleaseChoice { message: "Could not determine the installed version." },
+    }
+    let parsed = try std.json.decode<UpdateRelease>(json)
+    let release = match move parsed {
+        .Ok(r) => r,
+        .Err(_) => return ReleaseChoice { message: "Couldn't read the release information." },
+    }
+    if release.draft || release.prerelease {
+        return ReleaseChoice { message: "The latest release is not a stable update." }
+    }
+    let tag = release.tag_name.trim().clone()
+    let remote = match parse_update_version(tag.clone()) {
+        .Some(v) => v,
+        .None => return ReleaseChoice { message: "The latest release has an invalid version tag." },
+    }
+    let version = update_version_label(remote)
+    if !update_version_newer(remote, current) {
+        return ReleaseChoice {
+            ok: true,
+            available: false,
+            latest: version.clone(),
+            version,
+            tag,
+            message: "Bloodstream is up to date.",
+        }
+    }
+    let expected_asset = update_asset_name(version.clone())
+    for asset in release.assets {
+        if asset.name != expected_asset { continue }
+        if asset.size > MAX_UPDATE_BYTES { continue }
+        let url = asset.browser_download_url.clone()
+        if !valid_update_asset(tag, asset.name, url.clone(), loopback_feed) { continue }
+        return ReleaseChoice {
+            ok: true,
+            available: true,
+            latest: version.clone(),
+            version,
+            tag,
+            asset: expected_asset,
+            url,
+            size: asset.size,
+            message: "Bloodstream is available.",
+        }
+    }
+    ReleaseChoice { message: "The latest release has no verifiable macOS package yet." }
+}
+
+pub fn update_check_args(feed: str) -> Vec<str> {
+    let proto = if loopback_http_url(feed) { "=http,https" } else { "=https" }
+    [
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--location",
+        "--compressed",
+        "--max-time", "30",
+        "--connect-timeout", "10",
+        "--proto", proto.clone(),
+        "--proto-redir", proto,
+        "--header", "Accept: application/vnd.github+json",
+        "--header", "X-GitHub-Api-Version: 2022-11-28",
+        "--user-agent", UPDATE_USER_AGENT,
+        feed.clone(),
+    ]
+}
+
+pub fn update_download_args(zip_path: str, url: str, loopback_feed: bool) -> Vec<str> {
+    let proto = if loopback_feed { "=http,https" } else { "=https" }
+    [
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--location",
+        "--max-time", "300",
+        "--connect-timeout", "15",
+        "--max-filesize", "${MAX_UPDATE_BYTES}",
+        "--proto", proto.clone(),
+        "--proto-redir", proto,
+        "--user-agent", UPDATE_USER_AGENT,
+        "--output", zip_path.clone(),
+        url.clone(),
+    ]
+}
+
+/// Production feed plus a loopback-only override used by local update tests.
+pub fn update_feed() -> str needs { std.sys.Env } {
+    let override = (std.sys.Env.var("BLOODSTREAM_UPDATE_FEED") ?? "").trim().clone()
+    if !override.is_empty() && loopback_http_url(override.clone()) { return override }
+    UPDATE_FEED_URL.clone()
+}
+
+pub fn update_phase_busy(phase: u64) -> bool {
+    phase == UPDATE_CHECKING || phase == UPDATE_DOWNLOADING || phase == UPDATE_VERIFYING
+}
+
+pub fn valid_bundle_path(path: str) -> bool {
+    if path.len() <= 16u64 || !path.starts_with("/") || !path.ends_with("/Bloodstream.app") { return false }
+    if path.contains("\n") || path.contains("\r") || path.contains("\0") || path.contains("//") { return false }
+    true
+}
+
+pub fn valid_bundle_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn run_tool_status(exe: str, args: Vec<str>, timeout_ms: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    for arg in args {
+        if arg.contains("\0") { return false }
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1000000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if out.timed_out { return false }
+    match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+pub fn bundle_plist_value(bundle: str, key: str) -> Option<str> needs { std.sys.Process } {
+    if !valid_bundle_path(bundle.clone()) { return .None }
+    if key.is_empty() || key.contains("\n") || key.contains("\0") { return .None }
+    let cmd = std.sys.command("/usr/libexec/PlistBuddy")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "Print :${key}")
+    std.sys.arg(mut cmd, "${bundle}/Contents/Info.plist")
+    std.sys.timeout(mut cmd, 10000000000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if out.timed_out { return .None }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 { return .None }
+            let value = out.stdout.trim().clone()
+            if value.is_empty() { .None } else { .Some(value) }
+        },
+        _ => .None,
+    }
+}
+
+pub fn read_bundle_version(bundle: str) -> Option<str> needs { std.sys.Process } {
+    let raw = bundle_plist_value(bundle, "CFBundleShortVersionString")?
+    let parsed = parse_update_version(raw)?
+    .Some(update_version_label(parsed))
+}
+
+pub fn read_bundle_id(bundle: str) -> Option<str> needs { std.sys.Process } {
+    let value = bundle_plist_value(bundle, "CFBundleIdentifier")?
+    if !valid_bundle_id(value.clone()) { return .None }
+    .Some(value)
+}
+
+/// Verifies the extracted bundle's identity, version, executable and code
+/// signature before it may be installed.
+pub fn verify_update_bundle(bundle: str, expected_id: str, expected_version: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !valid_bundle_path(bundle.clone()) { return false }
+    if !valid_bundle_id(expected_id.clone()) { return false }
+    let version = match read_bundle_version(bundle.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if version != expected_version { return false }
+    let id = match read_bundle_id(bundle.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if id != expected_id { return false }
+    let exe = match bundle_plist_value(bundle.clone(), "CFBundleExecutable") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if exe != "Bloodstream" { return false }
+    let exe_path = "${bundle}/Contents/MacOS/Bloodstream"
+    let st = try std.sys.Fs.lstat(exe_path)
+    match st {
+        .Ok(meta) => { if meta.kind != .File { return false } },
+        .Err(_) => return false,
+    }
+    run_tool_status("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.clone()], 30000u64)
+}
+
+priv fn valid_update_cache(cache: str) -> bool {
+    let suffix = "/Library/Caches/Bloodstream"
+    if !cache.starts_with("/") || !cache.ends_with(suffix) || cache.len() <= suffix.len() { return false }
+    if cache.contains("//") { return false }
+    for part in cache.split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    true
+}
+
+pub fn update_work_dir(cache: str) -> str { "${cache}/Updates" }
+pub fn update_zip_path(cache: str) -> str { "${cache}/Updates/update.zip" }
+pub fn update_stage_dir(cache: str) -> str { "${cache}/Updates/stage" }
+pub fn update_staged_bundle(cache: str) -> str { "${cache}/Updates/stage/Bloodstream.app" }
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    st is .Ok(_)
+}
+
+priv fn remove_path(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    match st {
+        .Ok(_) => {
+            let removed = try std.sys.Fs.remove_tree(path)
+            removed is .Ok(_)
+        },
+        .Err(_) => true,
+    }
+}
+
+/// Recreates `<cache>/Updates` as a clean real directory (no symlink reuse).
+pub fn reset_update_work_dir(cache: str) -> bool needs { std.sys.Fs } {
+    if !valid_update_cache(cache.clone()) { return false }
+    let dir = update_work_dir(cache)
+    let st = try std.sys.Fs.lstat(dir.clone())
+    match st {
+        .Ok(meta) => {
+            if meta.kind != .Dir { return false }
+            let removed = try std.sys.Fs.remove_tree(dir.clone())
+            if removed is .Err(_) { return false }
+        },
+        .Err(err) => { if err.kind != .NotFound { return false } },
+    }
+    let made = try std.sys.Fs.make_dir_all(dir.clone())
+    made is .Ok(_)
+}
+
+pub fn update_download_ok(zip_path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(zip_path)
+    match st {
+        .Ok(meta) => meta.kind == .File && meta.len > 0u64 && meta.len <= MAX_UPDATE_BYTES,
+        .Err(_) => false,
+    }
+}
+
+/// Extracts the downloaded archive into a fresh staging directory and verifies
+/// the resulting Bloodstream.app before any install is offered.
+pub fn stage_update_package(zip_path: str, stage_dir: str, bundle: str, expected_id: str, expected_version: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !update_download_ok(zip_path.clone()) { return false }
+    if !remove_path(stage_dir.clone()) { return false }
+    let made = try std.sys.Fs.make_dir_all(stage_dir.clone())
+    if made is .Err(_) { return false }
+    let extracted = run_tool_status("/usr/bin/ditto", ["-x", "-k", zip_path.clone(), stage_dir.clone()], 120000u64)
+    if !extracted {
+        let _ = remove_path(stage_dir)
+        return false
+    }
+    let dir_stat = try std.sys.Fs.lstat(bundle.clone())
+    let is_dir = match dir_stat {
+        .Ok(meta) => meta.kind == .Dir,
+        .Err(_) => false,
+    }
+    if !is_dir || !verify_update_bundle(bundle.clone(), expected_id, expected_version) {
+        let _ = remove_path(stage_dir)
+        return false
+    }
+    true
+}
+
+/// Requests a check of the configured release feed.
+pub fn request_update_check(mut s: State, mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if update_phase_busy(s.update_phase) || s.update_phase == UPDATE_INSTALLING { return }
+    stop_child(mut rt.update)
+    rt.update_response = ""
+    rt.update_kind = "check"
+    let feed = update_feed()
+    s.update_loopback = loopback_http_url(feed.clone())
+    s.update_phase = UPDATE_CHECKING
+    s.update_error = false
+    s.update_version = ""
+    s.update_tag = ""
+    s.update_asset = ""
+    s.update_url = ""
+    s.update_size = 0u64
+    s.update_status = "Checking GitHub Releases for updates…"
+    launch(mut rt.update, "/usr/bin/curl", update_check_args(feed))
+}
+
+/// Downloads the verified release asset and stages it for installation.
+pub fn request_update_install(mut s: State, mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.update_phase != UPDATE_AVAILABLE { return }
+    let version = s.update_version.clone()
+    if !valid_update_asset(
+        s.update_tag.clone(),
+        s.update_asset.clone(),
+        s.update_url.clone(),
+        s.update_loopback,
+    ) {
+        s.update_phase = UPDATE_ERROR
+        s.update_error = true
+        s.update_status = "The update link could not be verified."
+        return
+    }
+    if !reset_update_work_dir(rt.cache.clone()) {
+        s.update_phase = UPDATE_AVAILABLE
+        s.update_error = true
+        s.update_status = "Could not prepare the update folder. Check permissions and try again."
+        return
+    }
+    let zip_path = update_zip_path(rt.cache.clone())
+    stop_child(mut rt.update)
+    rt.update_response = ""
+    rt.update_kind = "download"
+    s.update_phase = UPDATE_DOWNLOADING
+    s.update_error = false
+    s.update_status = "Downloading Bloodstream ${version}…"
+    launch(
+        mut rt.update,
+        "/usr/bin/curl",
+        update_download_args(zip_path, s.update_url.clone(), s.update_loopback),
+    )
+}
+
+/// Advances the updater state machine. Returns true when the UI should redraw.
+pub fn poll_update(mut s: State, mut rt: Runtime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.update_phase == UPDATE_VERIFYING {
+        let version = s.update_version.clone()
+        let zip_path = update_zip_path(rt.cache.clone())
+        let ok = stage_update_package(
+            zip_path.clone(),
+            update_stage_dir(rt.cache.clone()),
+            update_staged_bundle(rt.cache.clone()),
+            rt.app_bundle_id.clone(),
+            version.clone(),
+        )
+        let _ = remove_path(zip_path)
+        if !ok {
+            s.update_phase = UPDATE_AVAILABLE
+            s.update_error = true
+            s.update_status = "The downloaded update couldn't be verified. Try again."
+            return true
+        }
+        let staged_bundle = update_staged_bundle(rt.cache.clone())
+        let helper = "${staged_bundle}/Contents/MacOS/Bloodstream"
+        let target = rt.bundle.clone()
+        let pid = std.sys.Process.pid()
+        let started = if valid_bundle_path(target.clone()) {
+            start_detached_child(helper, [
+                "--apply-update",
+                "${pid}",
+                target.clone(),
+                staged_bundle.clone(),
+                version.clone(),
+                rt.app_bundle_id.clone(),
+            ])
+        } else { false }
+        if !started {
+            s.update_phase = UPDATE_AVAILABLE
+            s.update_error = true
+            s.update_status = "Couldn't start the installer. Try again."
+            return true
+        }
+        s.update_phase = UPDATE_INSTALLING
+        s.update_error = false
+        s.update_status = "Restarting Bloodstream ${version}…"
+        s.quit = true
+        return true
+    }
+    if s.update_phase != UPDATE_CHECKING && s.update_phase != UPDATE_DOWNLOADING { return false }
+    loop {
+        let part = read_child(mut rt.update)
+        if part.is_empty() { break }
+        rt.update_response.push(part)
+    }
+    if child_running(rt.update) { return false }
+    let failed = child_failed(rt.update)
+    stop_child(mut rt.update)
+    let response = std.mem.replace(mut rt.update_response, "")
+    if s.update_phase == UPDATE_CHECKING {
+        if failed || response.trim().is_empty() {
+            s.update_phase = UPDATE_ERROR
+            s.update_error = true
+            s.update_status = "Couldn't check for updates. Check your connection or try again later."
+            return true
+        }
+        let choice = evaluate_update_release(response, rt.app_version.clone(), s.update_loopback)
+        if !choice.ok {
+            s.update_phase = UPDATE_ERROR
+            s.update_error = true
+            s.update_status = choice.message
+            return true
+        }
+        s.update_error = false
+        s.update_version = choice.version.clone()
+        s.update_tag = choice.tag.clone()
+        s.update_asset = choice.asset.clone()
+        s.update_url = choice.url.clone()
+        s.update_size = choice.size
+        if choice.available {
+            s.update_phase = UPDATE_AVAILABLE
+            let size = if choice.size > 0u64 { " (${format_bytes(choice.size)})" } else { "" }
+            s.update_status = "Bloodstream ${choice.version} is available${size}."
+        } else {
+            s.update_phase = UPDATE_UP_TO_DATE
+            s.update_status = "Bloodstream ${choice.version} is up to date."
+        }
+        return true
+    }
+    // Downloading finished.
+    let version = s.update_version.clone()
+    let zip_path = update_zip_path(rt.cache.clone())
+    if failed || !update_download_ok(zip_path.clone()) {
+        let _ = remove_path(zip_path)
+        s.update_phase = UPDATE_AVAILABLE
+        s.update_error = true
+        s.update_status = "Couldn't download Bloodstream ${version}. Check your connection and try again."
+        return true
+    }
+    s.update_phase = UPDATE_VERIFYING
+    s.update_error = false
+    s.update_status = "Verifying the update package…"
+    true
+}
+
+/// Runs in the staged new app after the old app exits: waits for the old PID,
+/// swaps bundles with rollback protection, then launches the new app.
+pub fn apply_update_helper(
+    old_pid: str,
+    target: str,
+    staged: str,
+    expected_version: str,
+    expected_id: str,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid_opt: Option<u64> = try {
+        std.Option.Some(std.num.parse_u64(old_pid.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => std.Option.None,
+    }
+    let .Some(pid) = pid_opt else { return 2u8 }
+    if pid == 0u64 { return 2u8 }
+    let parsed_version = match parse_update_version(expected_version.trim()) {
+        .Some(v) => update_version_label(v),
+        .None => return 2u8,
+    }
+    if !valid_bundle_id(expected_id.clone()) { return 2u8 }
+    if !valid_bundle_path(target.clone()) || !valid_bundle_path(staged.clone()) { return 2u8 }
+    if target == staged { return 2u8 }
+
+    // Wait up to 20 seconds for the running app to finish exiting.
+    let checks: u64 = 0u64
+    while checks < 400u64 {
+        let alive = try {
+            std.sys.Process.kill(pid, 0)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !alive { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+        checks += 1u64
+    }
+    let still_alive = try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if still_alive { return 3u8 }
+
+    let backup = "${target}.update-backup"
+    if !path_exists(target.clone()) {
+        if path_exists(backup.clone()) {
+            let restored = try { std.sys.Fs.rename(backup.clone(), target.clone())?; true } catch { std.sys.IoError { .. } => false }
+            if restored {
+                let _ = reopen_update_app(target);
+                return 0u8
+            }
+        }
+        return 4u8
+    }
+    if !verify_update_bundle(staged.clone(), expected_id.clone(), parsed_version.clone()) {
+        let _ = reopen_update_app(target);
+        return 4u8
+    }
+    if !remove_path(backup.clone()) {
+        let _ = reopen_update_app(target);
+        return 4u8
+    }
+    let moved_old = try { std.sys.Fs.rename(target.clone(), backup.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !moved_old {
+        let _ = reopen_update_app(target);
+        return 5u8
+    }
+    let moved_new = try { std.sys.Fs.rename(staged.clone(), target.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !moved_new {
+        let _ = try { std.sys.Fs.rename(backup.clone(), target.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = reopen_update_app(target);
+        return 6u8
+    }
+    if !verify_update_bundle(target.clone(), expected_id.clone(), parsed_version.clone()) {
+        let _ = restore_update_backup(target.clone(), backup.clone());
+        let _ = reopen_update_app(target);
+        return 7u8
+    }
+    let opened = reopen_update_app(target.clone())
+    if !opened {
+        let _ = restore_update_backup(target.clone(), backup.clone());
+        let _ = reopen_update_app(target);
+        return 8u8
+    }
+    let _ = remove_path(backup);
+    let stage_dir = std.path.parent(staged.clone()) ?? ""
+    let updates_root = std.path.parent(stage_dir.clone()) ?? ""
+    if updates_root.starts_with("/") && updates_root.ends_with("/Library/Caches/Bloodstream/Updates") {
+        let _ = remove_path(updates_root)
+    }
+    0u8
+}
+
+priv fn reopen_update_app(target: str) -> bool needs { std.sys.Process } {
+    run_tool_status("/usr/bin/open", ["-n", target.clone()], 15000u64)
+}
+
+priv fn restore_update_backup(target: str, backup: str) -> bool needs { std.sys.Fs } {
+    if !path_exists(backup.clone()) { return false }
+    let failed = "${target}.update-failed"
+    let _ = remove_path(failed.clone())
+    if path_exists(target.clone()) {
+        let moved = try { std.sys.Fs.rename(target.clone(), failed.clone())?; true } catch { std.sys.IoError { .. } => false }
+        if !moved {
+            let removed = try { std.sys.Fs.remove_tree(target.clone())?; true } catch { std.sys.IoError { .. } => false }
+            if !removed { return false }
+        }
+    }
+    let restored = try { std.sys.Fs.rename(backup.clone(), target.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if restored {
+        let _ = remove_path(failed);
+    }
+    restored
+}
